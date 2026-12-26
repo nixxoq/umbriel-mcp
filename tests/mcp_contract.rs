@@ -4442,3 +4442,68 @@ fn rich_clipboard_tools_enforce_profiles_and_validate_inputs() {
         "cannot read image",
     );
 }
+
+#[test]
+fn umbriel_control_tools_enforce_profiles_validation_and_last_output_guard() {
+    let mut replies = canned_replies();
+    replies.insert(
+        "outputs".into(),
+        json!({"ok": [{"name": "DP-1", "enabled": true, "position": {"x": 0, "y": 0}}]}),
+    );
+    let fake = FakeUmbriel::start(replies);
+
+    let mut ro = McpProcess::start_with_profile(&fake.path, "read-only");
+    assert_err_contains(
+        &ro.call_tool(
+            "move_window",
+            json!({"mode": "direction", "target": "left"}),
+        ),
+        "read-only",
+    );
+    assert_err_contains(
+        &ro.call_tool("control_output", json!({"action": "dpms_on"})),
+        "read-only",
+    );
+    assert_err_contains(
+        &ro.call_tool("set_keyboard_layout", json!({"action": "next"})),
+        "read-only",
+    );
+    assert_err_contains(
+        &ro.call_tool(
+            "runtime_config",
+            json!({"action": "set", "key": "layout.gap", "value": 12}),
+        ),
+        "read-only",
+    );
+
+    let mut no_exec = McpProcess::start_with_profile(&fake.path, "no-exec");
+    assert_err_contains(
+        &no_exec.call_tool(
+            "runtime_config",
+            json!({"action": "set", "key": "general.autostart", "value": ["kitty"]}),
+        ),
+        "no-exec",
+    );
+    assert_err_contains(
+        &no_exec.call_tool(
+            "control_output",
+            json!({"action": "disable", "output": "DP-1"}),
+        ),
+        "only enabled output",
+    );
+    assert_err_contains(
+        &no_exec.call_tool(
+            "control_output",
+            json!({"action": "sdr_white", "nits": 5000}),
+        ),
+        "10 and 2000",
+    );
+    assert_err_contains(
+        &no_exec.call_tool("move_window", json!({"mode": "to", "x": 10})),
+        "requires both x and y",
+    );
+    assert_err_contains(
+        &no_exec.call_tool("set_keyboard_layout", json!({"action": "set"})),
+        "requires index",
+    );
+}
