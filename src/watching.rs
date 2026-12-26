@@ -41,7 +41,16 @@ fn title_change_note(window_id: &str, previous: Option<&str>, now: &str) -> Opti
 
 impl Watcher {
     pub fn capture(&self, area: &Area, max_width: u32) -> Result<(Capture, Vec<String>)> {
-        let shot = screen::capture(area, max_width)?;
+        self.capture_until(area, max_width, None)
+    }
+
+    pub fn capture_until(
+        &self,
+        area: &Area,
+        max_width: u32,
+        deadline: Option<Instant>,
+    ) -> Result<(Capture, Vec<String>)> {
+        let shot = screen::capture_until(area, max_width, deadline)?;
         let notes = self.remember(area, &shot);
         Ok((shot, notes))
     }
@@ -75,26 +84,38 @@ impl Watcher {
             .map(|sight| (sight.fingerprint.clone(), sight.captured_at))
     }
 
-    pub fn wait_for_text(
+    pub fn wait_for_text_with(
         &self,
         area: &Area,
         target: &str,
         timeout: Duration,
         max_width: u32,
+        exact: bool,
+        is_cancelled: &(impl Fn() -> bool + Sync),
     ) -> Result<TextWait> {
         let started = Instant::now();
         let mut attempts = 0;
+        let mut last_png: Option<Vec<u8>> = None;
         loop {
+            if is_cancelled() {
+                return Err(anyhow::anyhow!("wait_for_text was cancelled"));
+            }
             let (shot, notes) = self.capture(area, max_width)?;
             attempts += 1;
-            let matches = screen::find_text(&shot.native_png, target)?;
-            if !matches.is_empty() {
-                return Ok(TextWait::Found {
-                    matches,
-                    shot: Box::new(shot),
-                    notes,
-                    after: started.elapsed(),
-                });
+            let unchanged = last_png
+                .as_deref()
+                .is_some_and(|prev| prev == shot.native_png.as_slice());
+            if !unchanged {
+                let matches = shot.find_text_cancellable(target, exact, is_cancelled)?;
+                if !matches.is_empty() {
+                    return Ok(TextWait::Found {
+                        matches,
+                        shot: Box::new(shot),
+                        notes,
+                        after: started.elapsed(),
+                    });
+                }
+                last_png = Some(shot.native_png);
             }
             if started.elapsed() >= timeout {
                 return Ok(TextWait::NotFound { attempts });
@@ -103,12 +124,13 @@ impl Watcher {
         }
     }
 
-    pub fn wait_for_change(
+    pub fn wait_for_change_with(
         &self,
         area: &Area,
         timeout: Duration,
         settle: Duration,
         max_width: u32,
+        is_cancelled: &impl Fn() -> bool,
     ) -> Result<ChangeWait> {
         let started = Instant::now();
         let (baseline, baseline_time, compared_with_earlier_capture) = match self.last_sight(area) {
@@ -119,6 +141,9 @@ impl Watcher {
             }
         };
         let mut latest = loop {
+            if is_cancelled() {
+                return Err(anyhow::anyhow!("wait_for_change was cancelled"));
+            }
             let (shot, notes) = self.capture(area, max_width)?;
             if shot.fingerprint.differs_from(&baseline) {
                 break (shot, notes);
@@ -134,6 +159,9 @@ impl Watcher {
         let changed_after = started.elapsed();
         let mut steady_since = Instant::now();
         loop {
+            if is_cancelled() {
+                return Err(anyhow::anyhow!("wait_for_change was cancelled"));
+            }
             if steady_since.elapsed() >= settle {
                 return Ok(ChangeWait::Settled {
                     shot: Box::new(latest.0),

@@ -55,8 +55,10 @@ pub fn save_png(path: &str, png: &[u8]) -> Result<PathBuf> {
     }
     let staged = target.with_extension(format!("png.umbriel-mcp-{}", std::process::id()));
     std::fs::write(&staged, png).with_context(|| format!("cannot write {}", staged.display()))?;
-    std::fs::rename(&staged, &target)
-        .with_context(|| format!("cannot write {}", target.display()))?;
+    if let Err(error) = std::fs::rename(&staged, &target) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(error).with_context(|| format!("cannot write {}", target.display()));
+    }
     Ok(target)
 }
 

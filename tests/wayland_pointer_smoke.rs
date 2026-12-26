@@ -27,11 +27,18 @@ struct OutputTarget {
     name: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+enum ObservedPointerEvent {
+    Motion { x: i32, y: i32, time: u32 },
+    Button { button: u32, pressed: bool },
+}
+
 #[derive(Default)]
 struct ProbeState {
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     seat: Option<wl_seat::WlSeat>,
+    pointer: Option<wl_pointer::WlPointer>,
     outputs: Vec<OutputTarget>,
     layer_shell: Option<ZwlrLayerShellV1>,
     configured_surfaces: Option<Arc<AtomicU32>>,
@@ -39,6 +46,7 @@ struct ProbeState {
     surface_names: HashMap<ObjectId, String>,
     focused_output: Option<String>,
     last_global_position: Arc<Mutex<Option<(i32, i32)>>>,
+    pointer_events: Arc<Mutex<Vec<ObservedPointerEvent>>>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for ProbeState {
@@ -100,15 +108,20 @@ impl Dispatch<wl_output::WlOutput, ()> for ProbeState {
 
 impl Dispatch<wl_seat::WlSeat, ()> for ProbeState {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         seat: &wl_seat::WlSeat,
         event: wl_seat::Event,
         _: &(),
         _: &Connection,
         queue: &QueueHandle<Self>,
     ) {
-        if matches!(event, wl_seat::Event::Capabilities { .. }) {
-            seat.get_pointer(queue, ());
+        if let wl_seat::Event::Capabilities {
+            capabilities: wayland_client::WEnum::Value(caps),
+        } = event
+            && caps.contains(wl_seat::Capability::Pointer)
+            && state.pointer.is_none()
+        {
+            state.pointer = Some(seat.get_pointer(queue, ()));
         }
     }
 }
@@ -122,7 +135,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for ProbeState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let local = match event {
+        match event {
             wl_pointer::Event::Enter {
                 surface,
                 surface_x,
@@ -130,23 +143,55 @@ impl Dispatch<wl_pointer::WlPointer, ()> for ProbeState {
                 ..
             } => {
                 state.focused_output = state.surface_names.get(&surface.id()).cloned();
-                Some((surface_x, surface_y))
+                if let Some(output) = &state.focused_output
+                    && let Some((origin_x, origin_y)) = state.output_positions.get(output)
+                {
+                    *state.last_global_position.lock().unwrap() = Some((
+                        origin_x + surface_x.round() as i32,
+                        origin_y + surface_y.round() as i32,
+                    ));
+                }
             }
             wl_pointer::Event::Motion {
+                time,
                 surface_x,
                 surface_y,
+            } => {
+                if let Some(output) = &state.focused_output
+                    && let Some((origin_x, origin_y)) = state.output_positions.get(output)
+                {
+                    let global = (
+                        origin_x + surface_x.round() as i32,
+                        origin_y + surface_y.round() as i32,
+                    );
+                    *state.last_global_position.lock().unwrap() = Some(global);
+                    state
+                        .pointer_events
+                        .lock()
+                        .unwrap()
+                        .push(ObservedPointerEvent::Motion {
+                            x: global.0,
+                            y: global.1,
+                            time,
+                        });
+                }
+            }
+            wl_pointer::Event::Button {
+                button,
+                state: button_state,
                 ..
-            } => Some((surface_x, surface_y)),
-            _ => None,
-        };
-        let (Some((local_x, local_y)), Some(output)) = (local, &state.focused_output) else {
-            return;
-        };
-        if let Some((origin_x, origin_y)) = state.output_positions.get(output) {
-            *state.last_global_position.lock().unwrap() = Some((
-                origin_x + local_x.round() as i32,
-                origin_y + local_y.round() as i32,
-            ));
+            } => {
+                let pressed = matches!(
+                    button_state,
+                    wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed)
+                );
+                state
+                    .pointer_events
+                    .lock()
+                    .unwrap()
+                    .push(ObservedPointerEvent::Button { button, pressed });
+            }
+            _ => {}
         }
     }
 }
@@ -198,10 +243,7 @@ ignore_dispatch!(
 
 fn move_pointer(mcp: &mut McpProcess, x: i32, y: i32) {
     let response = mcp.call_tool("mouse_move", json!({"x":x,"y":y}));
-    assert!(
-        response.get("result").is_some(),
-        "mouse_move failed: {response}"
-    );
+    support::assert_tool_ok(&response);
 }
 
 #[derive(Debug)]
@@ -373,7 +415,9 @@ fn create_pointer_probe(
         surface.damage(0, 0, width, height);
         surface.commit();
     }
-    seat.get_pointer(&queue_handle, ());
+    if state.pointer.is_none() {
+        state.pointer = Some(seat.get_pointer(&queue_handle, ()));
+    }
     connection.flush().expect("map pointer probes");
     queue.roundtrip(&mut state).expect("map pointer probes");
     (connection, queue, state)
@@ -422,13 +466,151 @@ fn mcp_pointer_motion_is_exact_across_the_global_desktop_layout() {
         ),
     ] {
         let response = mcp.call_tool(tool, arguments);
-        assert!(
-            response.get("result").is_some(),
-            "{tool} failed: {response}"
-        );
+        support::assert_tool_ok(&response);
     }
     let observed = wait_for_position(&connection, &mut queue, &mut state, to);
     assert_eq!(observed, to, "drag should end on the second output");
+}
+
+#[test]
+#[ignore = "requires a running Umbriel session"]
+fn mcp_smooth_drag_delivers_intermediate_motion_events_over_duration() {
+    let (_, _, _, _, placements) = output_placements();
+    assert!(
+        !placements.is_empty(),
+        "requires at least one enabled output"
+    );
+    let output = &placements[0];
+    let from = (output.x + 200, output.y + 200);
+    let to = (output.x + 500, output.y + 400);
+
+    let (connection, mut queue, mut state) = create_pointer_probe(&placements);
+    let mut mcp = McpProcess::start_live();
+
+    // Prime pointer on the surface and drain any initial enter/motion events.
+    move_pointer(&mut mcp, from.0, from.1);
+    let _ = wait_for_position(&connection, &mut queue, &mut state, from);
+    state.pointer_events.lock().unwrap().clear();
+
+    let started = Instant::now();
+    let response = mcp.call_tool(
+        "mouse_drag",
+        json!({
+            "from_x": from.0,
+            "from_y": from.1,
+            "to_x": to.0,
+            "to_y": to.1,
+            "button": "left",
+            "duration_ms": 250
+        }),
+    );
+    let elapsed = started.elapsed();
+    support::assert_tool_ok(&response);
+    assert!(
+        elapsed >= Duration::from_millis(210),
+        "smooth drag finished too quickly: {elapsed:?}"
+    );
+
+    let observed = wait_for_position(&connection, &mut queue, &mut state, to);
+    assert_eq!(observed, to, "drag should finish at exact destination");
+    // Drain trailing button release event.
+    let release_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < release_deadline {
+        queue.dispatch_pending(&mut state).expect("dispatch");
+        let done = state.pointer_events.lock().unwrap().iter().any(|ev| {
+            matches!(
+                ev,
+                ObservedPointerEvent::Button {
+                    button: 0x110,
+                    pressed: false,
+                    ..
+                }
+            )
+        });
+        if done {
+            break;
+        }
+        if let Some(read_guard) = queue.prepare_read() {
+            let _ = read_guard.read();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let events = state.pointer_events.lock().unwrap().clone();
+    let press_idx = events
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                ObservedPointerEvent::Button {
+                    button: 0x110,
+                    pressed: true,
+                    ..
+                }
+            )
+        })
+        .expect("missing button press event");
+    let release_idx = events
+        .iter()
+        .rposition(|ev| {
+            matches!(
+                ev,
+                ObservedPointerEvent::Button {
+                    button: 0x110,
+                    pressed: false,
+                    ..
+                }
+            )
+        })
+        .expect("missing button release event");
+    assert!(
+        release_idx > press_idx,
+        "release must follow press: {events:?}"
+    );
+
+    let held_motions: Vec<(i32, i32, u32)> = events[press_idx + 1..release_idx]
+        .iter()
+        .filter_map(|ev| match ev {
+            ObservedPointerEvent::Motion { x, y, time } => Some((*x, *y, *time)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        held_motions.len() >= 10,
+        "expected >=10 intermediate motion events while button held, got {}: {held_motions:?}",
+        held_motions.len()
+    );
+    assert!(
+        held_motions.first().unwrap().2 > 0
+            && held_motions.last().unwrap().2 > held_motions.first().unwrap().2,
+        "expected advancing non-zero timestamps across drag: {held_motions:?}"
+    );
+    assert_eq!(
+        (
+            held_motions.last().unwrap().0,
+            held_motions.last().unwrap().1
+        ),
+        to
+    );
+
+    // Also confirm duration_ms: 0 stays fast and lands accurately.
+    let instant_start = Instant::now();
+    let instant = mcp.call_tool(
+        "mouse_drag",
+        json!({
+            "from_x": to.0,
+            "from_y": to.1,
+            "to_x": from.0,
+            "to_y": from.1,
+            "duration_ms": 0
+        }),
+    );
+    support::assert_tool_ok(&instant);
+    assert!(
+        instant_start.elapsed() < Duration::from_millis(150),
+        "instant drag took {:?}",
+        instant_start.elapsed()
+    );
 }
 
 fn wait_for_position(
@@ -510,10 +692,15 @@ fn capture_terminal_output(title: &str, interact: impl FnOnce(&mut McpProcess)) 
     let command = format!("kitty --title={title} -e sh -c 'cat > {}'", path.display());
     let mut mcp = McpProcess::start_live();
     let launched = mcp.call_tool("launch_app", json!({"command":command}));
-    assert!(
-        launched.get("result").is_some(),
-        "launch_app failed: {launched}"
-    );
+    support::assert_tool_ok(&launched);
+    if let Some(code) = launched["result"]["content"][0]["text"]
+        .as_str()
+        .and_then(|text| text.split("confirmation \"").nth(1))
+        .and_then(|rest| rest.split('"').next())
+    {
+        let confirmed = mcp.call_tool("confirm_launch", json!({"confirmation": code}));
+        support::assert_tool_ok(&confirmed);
+    }
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let window_id = loop {
@@ -536,14 +723,11 @@ fn capture_terminal_output(title: &str, interact: impl FnOnce(&mut McpProcess)) 
     };
 
     let focused = mcp.call_tool("focus_window", json!({"window_id":window_id}));
-    assert!(
-        focused.get("result").is_some(),
-        "focus_window failed: {focused}"
-    );
+    support::assert_tool_ok(&focused);
     wait_until_active(&mut mcp, &window_id);
     interact(&mut mcp);
     let eof = mcp.call_tool("key_press", json!({"keys":"ctrl+d"}));
-    assert!(eof.get("result").is_some(), "ctrl+d failed: {eof}");
+    support::assert_tool_ok(&eof);
 
     wait_until_window_closes(&mut mcp, &window_id);
 
@@ -567,10 +751,7 @@ fn capture_terminal_output(title: &str, interact: impl FnOnce(&mut McpProcess)) 
 
 fn assert_tool_succeeded(mcp: &mut McpProcess, tool: &str, arguments: Value) {
     let response = mcp.call_tool(tool, arguments);
-    assert!(
-        response.get("result").is_some(),
-        "{tool} failed: {response}"
-    );
+    support::assert_tool_ok(&response);
 }
 
 #[test]
@@ -626,12 +807,15 @@ fn mcp_virtual_keyboard_types_multiline_text_and_tabs() {
 fn mcp_virtual_keyboard_rejects_uncomposable_input_before_typing_anything() {
     let mut mcp = McpProcess::start_live();
     let bad_text = mcp.call_tool("type_text", json!({"text":"fine\u{7}bell"}));
+    assert_eq!(bad_text["result"]["isError"], true, "{bad_text}");
     assert!(
-        bad_text["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("control character")),
+        support::error_message(&bad_text).contains("control character"),
         "{bad_text}"
     );
     let bad_chord = mcp.call_tool("key_press", json!({"keys":"ctrl+nonsense"}));
-    assert!(bad_chord.get("error").is_some(), "{bad_chord}");
+    assert_eq!(bad_chord["result"]["isError"], true, "{bad_chord}");
+    assert!(
+        !support::error_message(&bad_chord).is_empty(),
+        "{bad_chord}"
+    );
 }

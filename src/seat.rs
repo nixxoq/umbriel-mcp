@@ -256,6 +256,7 @@ pub const NOT_REPORTED_BY_UMBRIEL: &[&str] = &[
     "input capture sessions, which discard virtual pointer input",
     "drag and drop in progress",
     "which surface is under the pointer",
+    "layer-shell surface rendered visibility, input regions, and hide/show animation state",
 ];
 
 pub fn input_state() -> Value {

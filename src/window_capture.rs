@@ -104,9 +104,14 @@ fn dispatch_until(
     connection: &Connection,
     queue: &mut EventQueue<CaptureState>,
     state: &mut CaptureState,
+    overall_deadline: Option<Instant>,
     finished: impl Fn(&CaptureState) -> bool,
 ) -> Result<()> {
-    let deadline = Instant::now() + CAPTURE_DEADLINE;
+    let default_deadline = Instant::now() + CAPTURE_DEADLINE;
+    let deadline = match overall_deadline {
+        Some(limit) => limit.min(default_deadline),
+        None => default_deadline,
+    };
     loop {
         queue.dispatch_pending(state)?;
         if finished(state) {
@@ -115,8 +120,7 @@ fn dispatch_until(
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(anyhow!(
-                "the compositor did not answer within {} seconds",
-                CAPTURE_DEADLINE.as_secs()
+                "the compositor did not answer within the capture deadline"
             ));
         }
         connection.flush()?;
@@ -140,6 +144,7 @@ fn read_frame(
     queue: &mut EventQueue<CaptureState>,
     connection: &Connection,
     window_id: &str,
+    deadline: Option<Instant>,
 ) -> Result<NativeCapture> {
     let handle = state
         .toplevels
@@ -165,7 +170,7 @@ fn read_frame(
             &handle_queue,
             (),
         );
-    dispatch_until(connection, queue, state, |state| {
+    dispatch_until(connection, queue, state, deadline, |state| {
         state.constraints_done || state.session_stopped
     })?;
     if state.session_stopped {
@@ -200,7 +205,7 @@ fn read_frame(
     frame.attach_buffer(&buffer);
     frame.damage_buffer(0, 0, width as i32, height as i32);
     frame.capture();
-    let captured = dispatch_until(connection, queue, state, |state| {
+    let captured = dispatch_until(connection, queue, state, deadline, |state| {
         state.frame_outcome.is_some()
     });
     frame.destroy();
@@ -233,8 +238,11 @@ pub fn available() -> bool {
     queue.roundtrip(&mut state).is_ok() && state.missing_protocol().is_none()
 }
 
-pub fn capture(window_id: &str) -> NativeCapture {
+pub fn capture_until(window_id: &str, deadline: Option<Instant>) -> NativeCapture {
     let attempt = || -> Result<NativeCapture> {
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Err(anyhow!("operation timed out"));
+        }
         let connection = match Connection::connect_to_env() {
             Ok(connection) => connection,
             Err(error) => {
@@ -254,7 +262,7 @@ pub fn capture(window_id: &str) -> NativeCapture {
         }
         queue.roundtrip(&mut state)?;
         queue.roundtrip(&mut state)?;
-        let outcome = read_frame(&mut state, &mut queue, &connection, window_id);
+        let outcome = read_frame(&mut state, &mut queue, &connection, window_id, deadline);
         for toplevel in &state.toplevels {
             if let Some(handle) = &toplevel.handle {
                 handle.destroy();

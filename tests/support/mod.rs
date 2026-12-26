@@ -90,11 +90,31 @@ fn logind_without_a_session() -> &'static Path {
     DIRECTORY.get_or_init(|| logind_reporting("exit 1"))
 }
 
+pub fn assert_tool_ok(response: &Value) {
+    assert!(
+        response.get("error").is_none(),
+        "expected tool success, got JSON-RPC error: {response}"
+    );
+    assert!(
+        response["result"].is_object(),
+        "expected tool result object, got: {response}"
+    );
+    assert_ne!(
+        response["result"]["isError"], true,
+        "expected tool success, got isError=true: {response}"
+    );
+}
+
 pub fn error_message(response: &Value) -> String {
-    response["error"]["message"]
-        .as_str()
-        .unwrap_or_else(|| panic!("expected an error response, got {response}"))
-        .to_owned()
+    if let Some(msg) = response["error"]["message"].as_str() {
+        return msg.to_owned();
+    }
+    if response["result"]["isError"] == true
+        && let Some(msg) = response["result"]["content"][0]["text"].as_str()
+    {
+        return msg.to_owned();
+    }
+    panic!("expected an error response, got {response}");
 }
 
 pub struct FakeUmbriel {
@@ -471,7 +491,7 @@ impl McpProcess {
 
     pub fn call_text(&mut self, tool: &str, arguments: Value) -> String {
         let response = self.call_tool(tool, arguments);
-        assert!(response.get("error").is_none(), "{tool} failed: {response}");
+        assert_tool_ok(&response);
         text_content(&response)
     }
 }

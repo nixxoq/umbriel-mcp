@@ -2,9 +2,22 @@ use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn bounded_timeout(deadline: Option<Instant>) -> Result<Duration> {
+    match deadline {
+        Some(limit) => {
+            let remaining = limit.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(anyhow!("operation timed out"));
+            }
+            Ok(remaining.min(REPLY_TIMEOUT))
+        }
+        None => Ok(REPLY_TIMEOUT),
+    }
+}
 
 pub fn socket_path() -> Result<String> {
     if let Ok(explicit) = std::env::var("UMBRIEL_SOCKET") {
@@ -17,12 +30,13 @@ pub fn socket_path() -> Result<String> {
     Ok(format!("{runtime_dir}/umbriel-{display}.sock"))
 }
 
-fn request(payload: Value) -> Result<Value> {
+fn request_with_deadline(payload: Value, deadline: Option<Instant>) -> Result<Value> {
+    let timeout = bounded_timeout(deadline)?;
     let path = socket_path()?;
     let stream = UnixStream::connect(&path)
         .with_context(|| format!("cannot reach umbriel at {path}; is the compositor running?"))?;
-    stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
-    stream.set_write_timeout(Some(REPLY_TIMEOUT))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
 
     let mut outgoing = stream.try_clone()?;
     writeln!(outgoing, "{payload}")?;
@@ -46,8 +60,16 @@ fn request(payload: Value) -> Result<Value> {
         .ok_or_else(|| anyhow!("reply carried neither ok nor err: {line}"))
 }
 
+fn request(payload: Value) -> Result<Value> {
+    request_with_deadline(payload, None)
+}
+
+pub fn query_until(command: &str, deadline: Option<Instant>) -> Result<Value> {
+    request_with_deadline(json!({ "cmd": command }), deadline)
+}
+
 pub fn query(command: &str) -> Result<Value> {
-    request(json!({ "cmd": command }))
+    query_until(command, None)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,16 +149,24 @@ fn with_protocol(send: impl Fn(Protocol) -> Result<()>) -> Result<()> {
     }
 }
 
-pub fn perform(action: &crate::actions::CompositorAction) -> Result<()> {
+pub fn perform_until(
+    action: &crate::actions::CompositorAction,
+    deadline: Option<Instant>,
+) -> Result<()> {
     with_protocol(|protocol| {
         match protocol {
-            Protocol::TypedActions => request(action.typed_request()),
-            Protocol::NameColonArgument => {
-                request(json!({ "cmd": "msg", "arg": action.legacy_text() }))
-            }
+            Protocol::TypedActions => request_with_deadline(action.typed_request(), deadline),
+            Protocol::NameColonArgument => request_with_deadline(
+                json!({ "cmd": "msg", "arg": action.legacy_text() }),
+                deadline,
+            ),
         }
         .map(|_| ())
     })
+}
+
+pub fn perform(action: &crate::actions::CompositorAction) -> Result<()> {
+    perform_until(action, None)
 }
 
 fn run_through_umbriel_command(words: &[String]) -> Result<()> {
@@ -177,8 +207,15 @@ pub fn focused_window() -> Result<Value> {
     }
 }
 
+pub fn windows_until(deadline: Option<Instant>) -> Result<Vec<Value>> {
+    Ok(query_until("windows", deadline)?
+        .as_array()
+        .cloned()
+        .unwrap_or_default())
+}
+
 pub fn windows() -> Result<Vec<Value>> {
-    Ok(query("windows")?.as_array().cloned().unwrap_or_default())
+    windows_until(None)
 }
 
 pub struct WindowPlacement {
@@ -194,31 +231,41 @@ pub struct WindowPlacement {
     pub title: Option<String>,
 }
 
-pub fn listed(command: &str) -> Vec<Value> {
-    query(command)
+pub fn listed_until(command: &str, deadline: Option<Instant>) -> Vec<Value> {
+    query_until(command, deadline)
         .ok()
         .and_then(|value| value.as_array().cloned())
         .unwrap_or_default()
 }
 
-pub fn window_placement(window_id: &str) -> Result<WindowPlacement> {
-    let all_windows = windows()?;
+pub fn listed(command: &str) -> Vec<Value> {
+    listed_until(command, None)
+}
+
+pub fn window_placement_until(
+    window_id: &str,
+    deadline: Option<Instant>,
+) -> Result<WindowPlacement> {
+    let all_windows = windows_until(deadline)?;
     let matching = all_windows
         .iter()
         .find(|entry| entry.get("id").and_then(Value::as_str) == Some(window_id))
         .cloned()
         .ok_or_else(|| anyhow!("no window with id {window_id}"))?;
-    let outputs = listed("outputs");
+    let outputs = listed_until("outputs", deadline);
     let on_screen = crate::placement::on_screen(&matching, &outputs);
     let output_area = matching
         .get("output")
         .and_then(Value::as_str)
         .and_then(|name| crate::placement::output_rect(&outputs, name));
-    let drawn_over =
-        crate::placement::things_drawn_over(&matching, &all_windows, &listed("layers"));
+    let drawn_over = crate::placement::things_drawn_over(
+        &matching,
+        &all_windows,
+        &listed_until("layers", deadline),
+    );
     let text_of =
         |entry: &Value, key: &str| entry.get(key).and_then(Value::as_str).map(str::to_owned);
-    let workspace_layout = listed("workspaces")
+    let workspace_layout = listed_until("workspaces", deadline)
         .iter()
         .find(|workspace| workspace.get("id") == matching.get("workspace"))
         .and_then(|workspace| text_of(workspace, "layout"));
@@ -246,4 +293,8 @@ pub fn window_placement(window_id: &str) -> Result<WindowPlacement> {
             .and_then(Value::as_str)
             .map(str::to_owned),
     })
+}
+
+pub fn window_placement(window_id: &str) -> Result<WindowPlacement> {
+    window_placement_until(window_id, None)
 }

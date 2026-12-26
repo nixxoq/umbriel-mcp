@@ -143,13 +143,11 @@ fn mcp_client_receives_compositor_errors_as_tool_errors() {
     let response = server.call_tool("list_windows", json!({}));
     let serialized = response.to_string();
     assert_eq!(
-        response["error"]["code"], -32603,
-        "expected MCP server error: {serialized}"
+        response["result"]["isError"], true,
+        "expected MCP tool error: {serialized}"
     );
     assert!(
-        response["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("window query denied by fake compositor")),
+        error_message(&response).contains("window query denied by fake compositor"),
         "expected compositor error in MCP response, got {serialized}"
     );
 }
@@ -173,7 +171,8 @@ fn assert_refused_by_profile(response: &Value, profile: &str) {
 }
 
 fn assert_not_refused_by_profile(response: &Value) {
-    if let Some(message) = response["error"]["message"].as_str() {
+    if response.get("error").is_some() || response["result"]["isError"] == true {
+        let message = error_message(response);
         assert!(
             !message.contains("profile"),
             "call should have passed the profile check, got: {message}"
@@ -198,7 +197,7 @@ fn every_profile_still_advertises_every_tool() {
     let fake = FakeUmbriel::start(canned_replies());
     let mut full = McpProcess::start(&fake.path);
     let expected = advertised_tool_names(&mut full);
-    assert!(expected.contains(&"launch_app".to_string()));
+    assert!(expected.iter().any(|i| i == "launch_app"));
 
     for profile in ALL_PROFILES {
         let mut server = McpProcess::start_with_profile(&fake.path, profile);
@@ -341,10 +340,7 @@ fn read_only_profile_permits_queries() {
         "list_layers",
     ] {
         let response = server.call_tool(tool, json!({}));
-        assert!(
-            response.get("result").is_some(),
-            "{tool} should work read-only: {response}"
-        );
+        support::assert_tool_ok(&response);
     }
 }
 
@@ -668,7 +664,7 @@ fn a_window_on_a_hidden_workspace_is_captured_by_its_id_without_switching() {
 
     let response = server.call_tool("screenshot", json!({"window_id":"hidden"}));
 
-    assert!(response.get("result").is_some(), "{response}");
+    support::assert_tool_ok(&response);
     let arguments = grim_arguments(&record);
     assert!(
         arguments.windows(2).any(|pair| pair == ["-T", "hidden"]),
@@ -701,7 +697,7 @@ fn an_older_grim_falls_back_to_the_region_of_a_visible_window() {
 
     let response = server.call_tool("screenshot", json!({"window_id":"shown"}));
 
-    assert!(response.get("result").is_some(), "{response}");
+    support::assert_tool_ok(&response);
     let arguments = grim_arguments(&record);
     assert!(
         arguments
@@ -1069,7 +1065,7 @@ fn no_exec_may_bind_ordinary_actions_but_not_programs() {
         json!({"chord":"Mod+B","action":"SPAWN:sh -c id"}),
     );
 
-    assert!(ordinary.get("result").is_some(), "{ordinary}");
+    support::assert_tool_ok(&ordinary);
     assert_refused_by_profile(&program, "no-exec");
     assert!(
         !std::fs::read_to_string(config_file(&home))
@@ -1113,7 +1109,7 @@ fn a_symlinked_config_stays_a_symlink_and_its_target_is_edited() {
         json!({"chord":"Mod+F","action":"window-close"}),
     );
 
-    assert!(response.get("result").is_some(), "{response}");
+    support::assert_tool_ok(&response);
     assert!(
         std::fs::symlink_metadata(config_file(&home))
             .unwrap()
@@ -1187,7 +1183,7 @@ fn quick_successive_edits_each_keep_their_own_backup() {
             "set_keybind",
             json!({"chord":chord,"action":action}),
         );
-        assert!(response.get("result").is_some(), "{response}");
+        support::assert_tool_ok(&response);
     }
 
     let directory = home.join(".config/umbriel");
@@ -1721,7 +1717,7 @@ fn a_user_requested_screenshot_lets_the_user_pick_a_window() {
         .server
         .call_tool("screenshot", json!({"ask_user_what_to_capture": true}));
 
-    assert!(response.get("result").is_some(), "{response}");
+    support::assert_tool_ok(&response);
     let arguments = desktop.grim_arguments();
     assert!(
         arguments.windows(2).any(|pair| pair == ["-T", "hidden"]),
@@ -1793,8 +1789,8 @@ fn a_screenshot_the_model_takes_for_itself_never_waits_for_the_user() {
         json!({"output": "HDMI-A-1", "ask_user_what_to_capture": true}),
     );
 
-    assert!(unasked.get("result").is_some(), "{unasked}");
-    assert!(targeted.get("result").is_some(), "{targeted}");
+    support::assert_tool_ok(&unasked);
+    support::assert_tool_ok(&targeted);
     assert!(
         desktop.server.approval_questions.is_empty(),
         "{:?}",
@@ -1934,15 +1930,15 @@ fn read_only_may_record_like_it_may_take_screenshots() {
     let started = desktop.server.call_tool("start_recording", json!({}));
     let stopped = desktop.server.call_tool("stop_recording", json!({}));
 
-    assert!(started.get("result").is_some(), "{started}");
-    assert!(stopped.get("result").is_some(), "{stopped}");
+    support::assert_tool_ok(&started);
+    support::assert_tool_ok(&stopped);
 }
 
 #[test]
 fn a_recording_is_finished_when_the_server_dies() {
     let mut desktop = CaptureDesktop::start("full", None, FAKE_RECORDER);
     let started = desktop.server.call_tool("start_recording", json!({}));
-    assert!(started.get("result").is_some(), "{started}");
+    support::assert_tool_ok(&started);
     std::thread::sleep(std::time::Duration::from_secs(12));
 
     let _ = desktop.server.child.kill();
@@ -3243,7 +3239,7 @@ fn newer_umbriel_gets_typed_actions_from_the_dedicated_tools() {
         ("toggle_overview", json!({})),
     ] {
         let response = call_and_confirm_launch(&mut server, tool, arguments);
-        assert!(response.get("error").is_none(), "{tool}: {response}");
+        support::assert_tool_ok(&response);
     }
 
     assert_eq!(
@@ -3282,7 +3278,7 @@ fn on_newer_umbriel_run_action_takes_either_syntax_through_the_umbriel_command()
     ] {
         let response =
             call_and_confirm_launch(&mut server, "run_action", json!({"action": action}));
-        assert!(response.get("error").is_none(), "{action}: {response}");
+        support::assert_tool_ok(&response);
     }
 
     assert_eq!(
@@ -3805,4 +3801,494 @@ fn ws_is_understood_as_workspace_and_looking_at_one_captures_its_windows() {
         let description = tool_description(&mut server, tool);
         assert!(description.contains("(ws)"), "{tool}: {description}");
     }
+}
+
+fn assert_err_contains(response: &Value, needle: &str) {
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert!(
+        error_message(response).contains(needle),
+        "expected {needle:?} in {response}"
+    );
+}
+
+#[test]
+fn drag_key_press_and_get_pixel_schemas_validation_and_occlusion_work() {
+    let fake = FakeUmbriel::start(canned_replies());
+    let mut server = McpProcess::start(&fake.path);
+
+    let tools = server.request("tools/list", json!({}));
+    let drag_schema = &tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "mouse_drag")
+        .unwrap()["inputSchema"];
+    for prop in ["duration_ms", "points", "modifiers", "hold_keys"] {
+        assert!(
+            drag_schema["properties"].get(prop).is_some(),
+            "{prop}: {drag_schema}"
+        );
+    }
+    let required: Vec<&str> = drag_schema["required"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    for field in [
+        "from_x",
+        "from_y",
+        "to_x",
+        "to_y",
+        "points",
+        "duration_ms",
+        "modifiers",
+        "hold_keys",
+    ] {
+        assert!(
+            !required.contains(&field),
+            "{field} must be optional: {required:?}"
+        );
+    }
+
+    assert_err_contains(
+        &server.call_tool(
+            "mouse_drag",
+            json!({"from_x": 0, "from_y": 0, "to_x": 100, "to_y": 100, "duration_ms": 30001}),
+        ),
+        "duration_ms",
+    );
+    for args in [
+        json!({"from_x": 0, "from_y": 0, "to_x": 100, "to_y": 100}),
+        json!({"from_x": 0, "from_y": 0, "to_x": 100, "to_y": 100, "duration_ms": 0}),
+        json!({"points": [{"x": 0, "y": 0}, {"x": 50, "y": 25, "duration_ms": 50}, {"x": 100, "y": 100}], "modifiers": ["shift"], "hold_keys": ["space"]}),
+    ] {
+        assert_err_contains(&server.call_tool("mouse_drag", args), "Wayland");
+    }
+
+    assert_err_contains(
+        &server.call_tool("key_press", json!({"keys": "Ctrl+N"})),
+        "Wayland",
+    );
+    assert_err_contains(
+        &server.call_tool("key_press", json!({"keys": "Ctrl+nonsense"})),
+        "unknown key",
+    );
+
+    let mut ro = McpProcess::start_with_profile(&fake.path, "read-only");
+    assert_err_contains(
+        &ro.call_tool("get_pixel", json!({"x": 10, "y": 10, "sample_size": 2})),
+        "sample_size",
+    );
+    assert_err_contains(
+        &ro.call_tool(
+            "get_pixel",
+            json!({"window_id": "window-a", "x": 5000, "y": 10}),
+        ),
+        "outside window",
+    );
+
+    // Drag segment crossing a floating popup is rejected even when both endpoints are clear.
+    let occ_fake = FakeUmbriel::start(HashMap::from([
+        (
+            "outputs".into(),
+            json!({"ok": [{"name": "DP-1", "enabled": true, "position": {"x": 0, "y": 0}, "logical_size": {"width": 1920, "height": 1080}}]}),
+        ),
+        (
+            "windows".into(),
+            json!({"ok": [
+                {"id": "canvas", "app_id": "krita", "title": "Krita", "output": "DP-1", "workspace": "DP-1:1", "visible": true, "active": true, "x": 0, "y": 0, "w": 1000, "h": 800},
+                {"id": "popup", "app_id": "dialog", "title": "Popup", "output": "DP-1", "workspace": "DP-1:1", "visible": true, "floating": true, "x": 400, "y": 0, "w": 10, "h": 800}
+            ]}),
+        ),
+        ("layers".into(), json!({"ok": []})),
+    ]));
+    let mut occ_srv = McpProcess::start(&occ_fake.path);
+    assert_err_contains(
+        &occ_srv.call_tool(
+            "mouse_drag",
+            json!({"window_id": "canvas", "from_x": 100, "from_y": 100, "to_x": 800, "to_y": 100}),
+        ),
+        "crosses",
+    );
+}
+
+#[test]
+fn run_steps_enforces_profile_prevalidation_and_consistent_zero_based_failure_reporting() {
+    let fake = FakeUmbriel::start(canned_replies());
+    let mut ro = McpProcess::start_with_profile(&fake.path, "read-only");
+    assert_err_contains(
+        &ro.call_tool(
+            "run_steps",
+            json!({"steps": [{"action": "wait", "duration_ms": 10}]}),
+        ),
+        "read-only",
+    );
+
+    let mut full = McpProcess::start(&fake.path);
+    assert_eq!(
+        full.call_tool("run_steps", json!({"steps": []}))["result"]["isError"],
+        true
+    );
+    assert_err_contains(
+        &full.call_tool(
+            "run_steps",
+            json!({"steps": vec![json!({"action": "screenshot"}); 5]}),
+        ),
+        "step 4 (screenshot)",
+    );
+    assert_err_contains(
+        &full.call_tool("run_steps", json!({"steps": [{"action": "wait", "duration_ms": 35000}, {"action": "wait", "duration_ms": 30000}]})),
+        "60000",
+    );
+    assert_err_contains(
+        &full.call_tool(
+            "run_steps",
+            json!({"steps": [{"action": "run_steps", "steps": []}]}),
+        ),
+        "unknown variant",
+    );
+
+    let partial = full.call_tool(
+        "run_steps",
+        json!({"steps": [
+            {"action": "wait", "duration_ms": 5},
+            {"action": "key_press", "keys": "Ctrl+N"},
+            {"action": "wait", "duration_ms": 5}
+        ]}),
+    );
+    assert_eq!(partial["result"]["isError"], true, "{partial}");
+    let sc = &partial["result"]["structuredContent"];
+    assert_eq!(
+        (
+            &sc["ok"],
+            &sc["completed_steps"],
+            &sc["total_steps"],
+            &sc["stopped_at"]
+        ),
+        (&json!(false), &json!(1), &json!(3), &json!(1))
+    );
+    assert_eq!(sc["results"].as_array().unwrap().len(), 2, "{sc}");
+    assert_eq!(
+        (
+            &sc["results"][0]["step"],
+            &sc["results"][0]["ok"],
+            &sc["results"][1]["step"],
+            &sc["results"][1]["ok"]
+        ),
+        (&json!(0), &json!(true), &json!(1), &json!(false))
+    );
+    assert!(
+        sc["error"].as_str().unwrap().contains("step 1 (key_press)"),
+        "{sc}"
+    );
+}
+
+#[test]
+fn run_steps_exposes_pixel_results_and_screenshot_captions_in_content_and_structured_content() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fake = FakeUmbriel::start(canned_replies());
+    fake.set_reply("outputs", json!({"ok": [{"name": "HDMI-A-1", "enabled": true, "position": {"x": 0, "y": 0}, "logical_size": {"width": 1920, "height": 1080}}]}));
+    let tools = support::scratch_directory("get-pixel-batch");
+    let (desktop_png, window_png) = (tools.join("desktop.png"), tools.join("window.png"));
+    image::RgbImage::from_pixel(1920, 1080, image::Rgb([0xE6, 0x48, 0x2E]))
+        .save(&desktop_png)
+        .unwrap();
+    image::RgbImage::from_pixel(1200, 900, image::Rgb([0x2A, 0x7B, 0xD4]))
+        .save(&window_png)
+        .unwrap();
+
+    let grim_path = tools.join("grim");
+    std::fs::write(&grim_path, format!(
+        "#!/bin/sh\n[ \"$1\" = \"-h\" ] && echo '  -T <id>' && exit 0\nfor a in \"$@\"; do [ \"$a\" = \"-T\" ] && exec /usr/bin/cat '{}'; done\nexec /usr/bin/cat '{}'\n",
+        window_png.display(), desktop_png.display()
+    )).unwrap();
+    std::fs::set_permissions(&grim_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut server = start_with_tools(&fake, &tools, &std::env::var("PATH").unwrap_or_default());
+
+    let scr = server.call_tool("get_pixel", json!({"x": 150, "y": 150}));
+    assert_eq!(
+        (
+            &scr["result"]["isError"],
+            &scr["result"]["structuredContent"]["hex"],
+            &scr["result"]["structuredContent"]["captured_by"]
+        ),
+        (&json!(false), &json!("#E6482E"), &json!("grim"))
+    );
+    assert!(
+        text_content(&scr).contains("#E6482E") && text_content(&scr).contains("captured_by=grim")
+    );
+
+    let before = fake.requests().len();
+    let win = server.call_tool(
+        "get_pixel",
+        json!({"window_id": "window-a", "x": 50, "y": 50}),
+    );
+    let win_queries = fake.requests()[before..]
+        .iter()
+        .filter(|c| c.get("cmd").and_then(Value::as_str) == Some("windows"))
+        .count();
+    assert_eq!(
+        win_queries, 1,
+        "window-relative get_pixel should fetch placement once"
+    );
+    assert_eq!(
+        (
+            &win["result"]["isError"],
+            &win["result"]["structuredContent"]["hex"]
+        ),
+        (&json!(false), &json!("#2A7BD4"))
+    );
+    assert!(
+        text_content(&win).contains("#2A7BD4") && text_content(&win).contains("window window-a")
+    );
+
+    let batch = server.call_tool("run_steps", json!({"steps": [
+        {"action": "get_pixel", "x": 150, "y": 150},
+        {"action": "get_pixel", "window_id": "window-a", "x": 50, "y": 50, "sample_size": 3},
+        {"action": "screenshot", "window_id": "window-a", "max_width": 640},
+        {"action": "screenshot", "region": {"x": 0, "y": 0, "width": 320, "height": 240}, "max_width": 320}
+    ]}));
+    assert_eq!(batch["result"]["isError"], false, "{batch}");
+    let content = batch["result"]["content"].as_array().unwrap();
+    let summary_text = content[0]["text"].as_str().unwrap();
+    for needle in [
+        "step 0 (get_pixel): pixel at screen (150, 150)",
+        "#E6482E",
+        "step 1 (get_pixel): pixel at (50, 50) in window window-a",
+        "#2A7BD4",
+        "step 2 (screenshot): screenshot #0",
+        "step 3 (screenshot): screenshot #1",
+        "native (deprecated",
+        "capture_local (",
+        "monitor_native (",
+    ] {
+        assert!(
+            summary_text.contains(needle),
+            "missing {needle:?} in {summary_text}"
+        );
+    }
+    let sc = &batch["result"]["structuredContent"];
+    let results = sc["results"].as_array().unwrap();
+    assert_eq!(
+        (
+            &sc["completed_steps"],
+            &results[0]["hex"],
+            &results[0]["captured_by"],
+            &results[1]["hex"],
+            &results[1]["actual_samples"]
+        ),
+        (
+            &json!(4),
+            &json!("#E6482E"),
+            &json!("grim"),
+            &json!("#2A7BD4"),
+            &json!(9)
+        )
+    );
+    assert!(!results[0]["capture_x"].is_null() && !results[0]["monitor_native_x"].is_null());
+    assert_eq!(content.len(), 5, "{batch}");
+    assert_eq!(
+        (
+            &results[2]["image_index"],
+            &results[2]["content_block_index"],
+            &content[2]["type"]
+        ),
+        (&json!(0), &json!(2), &json!("image"))
+    );
+    assert_eq!(
+        (
+            &results[3]["image_index"],
+            &results[3]["content_block_index"],
+            &content[4]["type"]
+        ),
+        (&json!(1), &json!(4), &json!("image"))
+    );
+    assert!(
+        content[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("step 2 (screenshot #0)")
+            && content[3]["text"]
+                .as_str()
+                .unwrap()
+                .contains("step 3 (screenshot #1)")
+    );
+
+    let partial = server.call_tool(
+        "run_steps",
+        json!({"steps": [
+            {"action": "get_pixel", "x": 150, "y": 150},
+            {"action": "screenshot", "window_id": "window-a", "max_width": 640},
+            {"action": "key_press", "keys": "Ctrl+N"}
+        ]}),
+    );
+    assert_eq!(partial["result"]["isError"], true, "{partial}");
+    let p_content = partial["result"]["content"].as_array().unwrap();
+    let p_text = p_content[0]["text"].as_str().unwrap();
+    assert!(
+        p_text.contains("step 0 (get_pixel)")
+            && p_text.contains("#E6482E")
+            && p_text.contains("step 1 (screenshot): screenshot #0")
+            && p_text.contains("step 2 (key_press)")
+    );
+    assert_eq!(
+        (p_content.len(), &p_content[2]["type"]),
+        (3, &json!("image"))
+    );
+    let p_sc = &partial["result"]["structuredContent"];
+    assert_eq!(
+        (
+            &p_sc["completed_steps"],
+            &p_sc["stopped_at"],
+            &p_sc["results"][0]["hex"],
+            &p_sc["results"][1]["content_block_index"]
+        ),
+        (&json!(2), &json!(2), &json!("#E6482E"), &json!(2))
+    );
+}
+
+#[test]
+fn ocr_tools_rank_standalone_labels_flag_ambiguity_and_frame_untrusted_data() {
+    let fake = FakeUmbriel::start(canned_replies());
+    let tools = fake_tools_directory(Some(&grim_that_captures_the_fixture()), None);
+    let mut server = start_with_tools(&fake, &tools, "/usr/bin");
+
+    let ocr_shot = server.call_tool("screenshot_with_ocr", json!({}));
+    assert_eq!(
+        ocr_shot["result"]["structuredContent"]["untrusted_application_data"],
+        true
+    );
+    assert!(text_content(&ocr_shot).contains("<ocr-data>"));
+
+    let exact_cancel = server.call_tool(
+        "find_text_on_screen",
+        json!({"target": "Cancel", "exact": true}),
+    );
+    let sc = &exact_cancel["result"]["structuredContent"];
+    assert_eq!(
+        (
+            &sc["untrusted_application_data"],
+            &sc["exact"],
+            &sc["ambiguous"],
+            &sc["matches"][0]["match_kind"],
+            &sc["matches"][0]["standalone"]
+        ),
+        (
+            &json!(true),
+            &json!(true),
+            &json!(false),
+            &json!("exact_label"),
+            &json!(true)
+        )
+    );
+    assert!(text_content(&exact_cancel).contains("Untrusted OCR application data"));
+
+    assert_err_contains(
+        &server.call_tool("click_text", json!({"target": "Cancel", "match_index": 5})),
+        "out of range",
+    );
+    let sub = server.call_tool("click_text", json!({"target": "ancel"}));
+    assert_err_contains(&sub, "uncertain substring match");
+    assert_err_contains(&sub, "match_index=0");
+}
+
+#[test]
+fn a11y_tools_enforce_profiles_validate_parameters_and_reject_stale_refs() {
+    let fake = FakeUmbriel::start(canned_replies());
+    let mut ro = McpProcess::start_with_profile(&fake.path, "read-only");
+    for tool in [
+        "a11y_focus_element",
+        "a11y_activate_element",
+        "a11y_set_element",
+    ] {
+        assert_err_contains(
+            &ro.call_tool(tool, json!({"element_ref": "s1:e1"})),
+            "read-only",
+        );
+    }
+    assert_err_contains(
+        &ro.call_tool("a11y_read_element", json!({"element_ref": "s99:e1"})),
+        "invalid element_ref",
+    );
+
+    let mut full = McpProcess::start(&fake.path);
+    assert_err_contains(
+        &full.call_tool(
+            "a11y_set_element",
+            json!({"element_ref": "s1:e1", "text": "a", "checked": true}),
+        ),
+        "exactly one",
+    );
+    assert_err_contains(
+        &full.call_tool("a11y_activate_element", json!({"element_ref": "badref"})),
+        "invalid element_ref",
+    );
+    assert_eq!(
+        full.call_tool("no_such_tool_xyz", json!({}))["error"]["code"],
+        -32601
+    );
+
+    assert_eq!(
+        full.call_tool("get_pixel", json!({"x": 99999, "y": 99999}))["result"]["isError"],
+        true
+    );
+    assert!(text_content(&full.call_tool("list_windows", json!({}))).contains("window-a"));
+
+    let mut second = McpProcess::start(&fake.path);
+    let r1 = full.call_tool(
+        "a11y_read_element",
+        json!({"element_ref": "s00000000000000000000000000000000_1:e1"}),
+    );
+    let r2 = second.call_tool(
+        "a11y_read_element",
+        json!({"element_ref": "s00000000000000000000000000000000_1:e1"}),
+    );
+    assert_err_contains(&r1, "different server instance");
+    assert_err_contains(&r2, "different server instance");
+    assert_ne!(error_message(&r1), error_message(&r2));
+}
+
+#[test]
+fn fullscreen_windows_ignore_top_layers_and_uncertain_layers_fail_closed_when_unverifiable() {
+    let mut replies = canned_replies();
+    replies.insert("windows".into(), json!({"ok": [
+        {"id": "fs1", "app_id": "krita", "title": "Krita", "output": "DP-1", "workspace": "DP-1:1", "visible": true, "fullscreen": true, "focused": true, "x": 0, "y": 0, "w": 1920, "h": 1080},
+        {"id": "tiled1", "app_id": "kate", "title": "Kate", "output": "DP-1", "workspace": "DP-1:2", "visible": true, "fullscreen": false, "focused": false, "x": 0, "y": 0, "w": 1920, "h": 1080}
+    ]}));
+    replies.insert("outputs".into(), json!({"ok": [{"name": "DP-1", "enabled": true, "position": {"x": 0, "y": 0}, "logical_size": {"width": 1920, "height": 1080}, "scale": 1.0}]}));
+    replies.insert("layers".into(), json!({"ok": [
+        {"layer": "top", "namespace": "auto-bar", "output": "DP-1", "mapped": true, "exclusive_zone": 0, "keyboard_interactivity": "none", "focused": false, "x": 88, "y": 0, "w": 1744, "h": 40},
+        {"layer": "overlay", "namespace": "osd-banner", "output": "DP-1", "mapped": true, "exclusive_zone": 0, "keyboard_interactivity": "none", "focused": false, "x": 800, "y": 500, "w": 200, "h": 60}
+    ]}));
+    let fake = FakeUmbriel::start(replies);
+    let tools = fake_tools_directory(None, None);
+    let mut server = start_with_tools(&fake, &tools, "/usr/bin");
+
+    let fs_top = server.call_tool(
+        "mouse_click",
+        json!({"window_id": "fs1", "x": 107, "y": 14}),
+    );
+    assert!(!error_message(&fs_top).contains("auto-bar"), "{fs_top}");
+    assert_err_contains(
+        &server.call_tool(
+            "mouse_click",
+            json!({"window_id": "fs1", "x": 850, "y": 520}),
+        ),
+        "osd-banner",
+    );
+
+    let tiled_top = server.call_tool(
+        "mouse_click",
+        json!({"window_id": "tiled1", "x": 107, "y": 14}),
+    );
+    for needle in ["auto-bar", "could not be verified", "input regions"] {
+        assert_err_contains(&tiled_top, needle);
+    }
+    let drag_bar = server.call_tool(
+        "mouse_drag",
+        json!({"window_id": "tiled1", "from_x": 10, "from_y": 20, "to_x": 1900, "to_y": 20}),
+    );
+    assert_err_contains(&drag_bar, "auto-bar");
+    assert_err_contains(&drag_bar, "could not be verified");
 }

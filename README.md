@@ -453,9 +453,81 @@ waits for you.
   settled picture; if nothing changed, it says so. Both give up after 10 seconds by default
   (30 at most), so an agent can wait for a page to load instead of guessing with sleeps.
 
-`key_press` takes chords such as `ctrl+shift+Tab`, `super+q`, `F5` or `alt+Left`; an uppercase
-letter (`ctrl+A`) implies Shift. `type_text` accepts any Unicode text, with `\n` typed as Return
-and `\t` as Tab.
+`mouse_drag` moves smoothly along either an endpoint pair (`from_x`/`from_y`/`to_x`/`to_y`) or
+a multi-point path (`points: [{x, y, duration_ms?}, ...]`, 2–512 waypoints) while holding the
+mouse button continuously over `duration_ms` (optional, default `250` ms, at most `30000` ms;
+pass `0` for an instant drag). Per-point `duration_ms` (on `points[1..]`) overrides that
+segment's duration while un-overridden segments split the remaining budget proportionally by
+length. All four mouse tools (`mouse_move`, `mouse_click`, `mouse_scroll`, `mouse_drag`) also
+accept optional `modifiers` (`["ctrl", "shift", "alt", "super"]`) and `hold_keys` (e.g.
+`["space"]`), releasing any mouse button first and then held keys and modifiers in reverse order
+on completion, error, cancellation, or disconnection.
+
+Target safety: when `window_id` is passed, keyboard tools verify focus before and during typing,
+and pointer tools validate visibility, monitor bounds, and known window/layer occlusion across
+every waypoint and complete drag segment, aborting and releasing held inputs if the target
+closes, hides, moves/resizes, becomes covered, or loses focus. Note that Umbriel does not
+report pointer grabs, pointer constraints, or surface-under-pointer hit-testing over IPC.
+
+`key_press` takes chords such as `Ctrl+N`, `Ctrl+Shift+N`, `Ctrl++`, `Ctrl+minus`, `super+q`,
+`F5` or `alt+Left` using a layout-independent US-Latin virtual keyboard keymap without altering
+your physical keyboard layout. When modifiers are present, letter case is treated as notation
+and does not imply Shift (`Ctrl+N` presses Control+n; write `Ctrl+Shift+N` when you want Shift).
+A bare uppercase letter with no modifiers (`A`) still implies Shift. `type_text` accepts any
+Unicode text, with `\n` typed as Return and `\t` as Tab.
+
+`run_steps` executes an ordered batch of 1–64 steps (`mouse_move`, `mouse_click`, `mouse_scroll`,
+`mouse_drag`, `type_text`, `key_press`, `wait`, `focus_window`, `get_pixel`, `screenshot`)
+under a single input lock within a 60-second total budget, validating all steps before starting,
+stopping on the first failure/cancellation/timeout, and returning 0-based `completed_steps`,
+`stopped_at`, and per-step `results` in both `structuredContent` and human-readable `content`
+(with per-screenshot caption blocks preceding each image block).
+
+`get_pixel` reads a pixel's RGBA and HEX color in memory at logical `(x, y)` with optional
+`sample_size` (`1`, `3`, or `5` native pixels), accounting for fractional scaling, mixed-DPI
+outputs, negative origins, and display transforms. Omitting `window_id` samples the visible
+desktop; providing `window_id` samples that window via native window capture independently of
+focus or occlusion where supported. Responses expose `monitor_native_x`/`monitor_native_y`
+(physical monitor coordinates with `output`) and `capture_x`/`capture_y` (buffer-local coordinates);
+`native_x`/`native_y` are retained as deprecated compatibility aliases equal to `capture_x`/`capture_y`.
+Captures are processed in memory and only written to disk when `save_to` is explicitly provided.
+
+`mouse_scroll` supports `up`, `down`, `left`, and `right` wheel steps using discrete Wayland
+wheel events. Window-targeted pointer actions respect `wlr-layer-shell` Z-order (fullscreen
+windows are only occluded by `overlay` layers, not `top` layers), and for mapped non-exclusive
+`top` layers that overlap a non-fullscreen target point, Umbriel's lack of layer visibility/input-region
+IPC is mitigated by comparing a small `grim` desktop patch against native window capture (failing
+closed if unverifiable and noting uncertainty when visually hidden). `find_text_on_screen` and
+`click_text` use local background normalization for mixed-polarity UIs, adaptive overlapping tiling
+above 2.2 MP, rank standalone labels ahead of prose occurrences, support `exact: true`, and refuse
+ambiguous or uncertain implicit matches (substring or low-confidence) unless `match_index` or a
+narrower `window_id`/`region` is supplied.
+
+Semantic GUI interaction via native AT-SPI (`a11y_get_tree`, `a11y_find_elements`,
+`a11y_read_element`, `a11y_focus_element`, `a11y_activate_element`, `a11y_set_element`) lets you
+inspect and interact with Qt6, GTK, and Electron widgets using 128-bit instance-scoped
+`element_ref` handles (`"s<32-hex>_1:e4"`) with stale-reference and cross-window/cross-app
+protection. `a11y_get_tree` uses visible/actionable-prioritized BFS (`include_invisible: false`
+by default), `Bounds` reports `coord_space` (`"window"` via `GetExtents(1)`), and
+`a11y_focus_element` succeeds if already focused or accepts opt-in `fallback_click: true` for
+non-activating text/value inputs. Recoverable tool errors are returned as MCP `isError: true`
+results so the server process and snapshots stay intact across errors. Clipboard contents, OCR
+text, and AT-SPI accessibility data are framed as untrusted application data.
+
+Known limitations: Umbriel's IPC does not expose compositor pointer hit-testing or pointer grabs;
+pointer/modifier settle delays are compatibility measures rather than synchronization guarantees;
+applications launched before `org.a11y.Status.IsEnabled=true` do not retroactively join AT-SPI.
+
+Input operations are serialized so concurrent pointer and keyboard tool calls do not interleave,
+and held mouse buttons or modifier keys are released automatically on errors or cancellation.
+
+**MCP API compatibility vs. intentional behavioral changes:** Existing `mouse_drag` and
+`key_press` schemas remain backward compatible (`duration_ms`, `points`, `modifiers`, and
+`hold_keys` are optional). Two behaviors changed intentionally: `mouse_drag` now defaults to a
+smooth 250 ms drag instead of an instantaneous jump (pass `duration_ms: 0` for the old instant
+jump), and modified key chords like `Ctrl+N` no longer add an implicit Shift modifier
+(previously `ctrl+A` implied `ctrl+shift+a`; write `Ctrl+Shift+A` explicitly when Shift is
+desired).
 
 `run_action` accepts any action `list_actions` shows, written either way
 (`workspace-switch 2 --output DP-1` or `workspace-switch:2/DP-1`), so the compositor's full verb

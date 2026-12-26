@@ -9,10 +9,7 @@ use wl_clipboard_rs::paste::{self, ClipboardType, MimeType as PasteMime, Seat};
 
 fn write_clipboard(mcp: &mut McpProcess, text: &str) {
     let response = mcp.call_tool("clipboard_write", json!({"text":text}));
-    assert!(
-        response.get("result").is_some(),
-        "clipboard_write returned an error response"
-    );
+    support::assert_tool_ok(&response);
 }
 
 fn read_clipboard(mcp: &mut McpProcess) -> Value {
@@ -136,10 +133,8 @@ fn read_reports_a_clear_error_when_the_clipboard_holds_no_text() {
 
     let mut mcp = McpProcess::start_live();
     let response = read_clipboard(&mut mcp);
-    let message = response["error"]["message"]
-        .as_str()
-        .expect("reading a clipboard without text should be an error")
-        .to_lowercase();
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    let message = support::error_message(&response).to_lowercase();
     assert!(
         message.contains("no text") || message.contains("not text"),
         "error should say the clipboard holds no text, got: {message}"
