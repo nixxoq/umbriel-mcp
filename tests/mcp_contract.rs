@@ -4292,3 +4292,88 @@ fn fullscreen_windows_ignore_top_layers_and_uncertain_layers_fail_closed_when_un
     assert_err_contains(&drag_bar, "auto-bar");
     assert_err_contains(&drag_bar, "could not be verified");
 }
+
+#[test]
+fn virtual_desktop_and_virtual_output_tools_enforce_profiles_validation_and_ipc() {
+    let mut replies = canned_replies();
+    replies.insert("output-create".into(), json!({"ok": "vd-out"}));
+    replies.insert("output-destroy".into(), json!({"ok": null}));
+    let fake = FakeUmbriel::start(replies);
+
+    // read-only allows list_virtual_desktops, refuses virtual outputs & virtual desktops
+    let mut ro = McpProcess::start_with_profile(&fake.path, "read-only");
+    let listed: Value = serde_json::from_str(&text_content(
+        &ro.call_tool("list_virtual_desktops", json!({})),
+    ))
+    .expect("sessions JSON");
+    assert_eq!(listed["sessions"][0]["session_id"], "host");
+    assert_eq!(listed["sessions"][0]["is_host"], true);
+    assert_err_contains(
+        &ro.call_tool("create_virtual_output", json!({"name": "vd-out"})),
+        "read-only",
+    );
+    assert_err_contains(
+        &ro.call_tool("create_virtual_desktop", json!({})),
+        "read-only",
+    );
+
+    // no-exec allows virtual outputs (Control) and rejects virtual desktops (Execute)
+    let mut no_exec = McpProcess::start_with_profile(&fake.path, "no-exec");
+    let created: Value = serde_json::from_str(&text_content(&no_exec.call_tool(
+        "create_virtual_output",
+        json!({"name": "vd-out", "mode": "1280x720@60"}),
+    )))
+    .expect("create_virtual_output JSON");
+    assert_eq!(created["created"], "vd-out");
+    assert!(
+        text_content(&no_exec.call_tool("destroy_virtual_output", json!({"name": "vd-out"})))
+            .contains("vd-out")
+    );
+    assert!(fake.requests().iter().any(|req| {
+        req["cmd"] == "output-create" && req["args"] == json!(["vd-out", "1280x720@60"])
+    }));
+    assert!(
+        fake.requests()
+            .iter()
+            .any(|req| { req["cmd"] == "output-destroy" && req["args"] == json!(["vd-out"]) })
+    );
+    assert_err_contains(
+        &no_exec.call_tool("create_virtual_desktop", json!({})),
+        "no-exec",
+    );
+    assert_err_contains(
+        &no_exec.call_tool("destroy_virtual_desktop", json!({"session_id": "vd-1"})),
+        "no-exec",
+    );
+
+    // full profile validates inputs before asking, asks for approval without dialog, and routes session_id
+    let mut full = McpProcess::start(&fake.path);
+    assert_err_contains(
+        &full.call_tool("create_virtual_desktop", json!({"name": "host"})),
+        "reserved",
+    );
+    assert_err_contains(
+        &full.call_tool("create_virtual_desktop", json!({"resolution": "50x50"})),
+        "allowed range",
+    );
+    assert_err_contains(
+        &full.call_tool("destroy_virtual_desktop", json!({"session_id": "host"})),
+        "cannot destroy",
+    );
+    assert_err_contains(
+        &full.call_tool("list_windows", json!({"session_id": "missing"})),
+        "active sessions: host",
+    );
+    assert!(
+        text_content(&full.call_tool("list_windows", json!({"session_id": "host"})))
+            .contains("window-a")
+    );
+    let pending_msg = text_content(&full.call_tool(
+        "create_virtual_desktop",
+        json!({"name": "agent-1", "mode": "headless", "resolution": "1280x720@60"}),
+    ));
+    assert!(
+        pending_msg.contains("confirm_launch") && pending_msg.contains("agent-1"),
+        "{pending_msg}"
+    );
+}

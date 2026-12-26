@@ -58,7 +58,7 @@ fn spawning_thread() -> &'static Mutex<Sender<SpawnRequest>> {
     })
 }
 
-fn spawn_tied_to_this_server(command: Command) -> std::io::Result<Child> {
+pub(crate) fn spawn_tied_to_this_server(command: Command) -> std::io::Result<Child> {
     let (reply, answer) = channel();
     spawning_thread()
         .lock()
@@ -185,6 +185,7 @@ impl Recorder {
             File::create(&log).with_context(|| format!("cannot create {}", log.display()))?;
 
         let mut command = Command::new("wf-recorder");
+        crate::session::current().apply_subprocess_env(&mut command);
         command
             .args(recorder_arguments(&file, &area, audio))
             .stdin(Stdio::null())

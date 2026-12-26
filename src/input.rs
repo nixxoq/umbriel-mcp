@@ -102,8 +102,6 @@ impl Drop for InputLockGuard<'_> {
     }
 }
 
-pub(crate) static INPUT_LOCK: InputLock = InputLock::new();
-
 #[derive(Clone, Copy)]
 struct DesktopLayout {
     origin_x: i64,
@@ -201,8 +199,7 @@ pub fn input_protocol_support() -> Result<(bool, bool)> {
 
 pub(crate) fn discover_input_globals()
 -> Result<(Connection, EventQueue<InputGlobals>, InputGlobals)> {
-    let connection = Connection::connect_to_env()
-        .context("cannot connect to Wayland; check WAYLAND_DISPLAY and XDG_RUNTIME_DIR")?;
+    let connection = crate::session::current().connect_wayland()?;
     let mut queue = connection.new_event_queue();
     connection.display().get_registry(&queue.handle(), ());
     let mut globals = InputGlobals::default();
@@ -300,7 +297,7 @@ trait PointerSink {
     fn is_disconnected(&self) -> bool;
 }
 
-struct WaylandPointer {
+pub(crate) struct WaylandPointer {
     connection: Connection,
     _queue: EventQueue<InputGlobals>,
     _globals: InputGlobals,
@@ -417,8 +414,6 @@ pub(crate) fn resolve_scroll_axis(direction: &str, amount: i32) -> Result<(wl_po
     }
 }
 
-static WAYLAND_POINTER: Mutex<Option<WaylandPointer>> = Mutex::new(None);
-
 pub(crate) fn with_cached_device<D, T>(
     slot: &Mutex<Option<D>>,
     connect: impl FnOnce() -> Result<D>,
@@ -448,7 +443,8 @@ fn with_cached_pointer<P: PointerSink, T>(
 fn with_wayland_pointer_unlocked<T>(
     action: impl FnOnce(&mut WaylandPointer) -> Result<T>,
 ) -> Result<T> {
-    with_cached_pointer(&WAYLAND_POINTER, WaylandPointer::connect, action)
+    let session = crate::session::current();
+    with_cached_pointer(&session.pointer, WaylandPointer::connect, action)
 }
 
 pub(crate) fn pointer_button_code(button: &str) -> Result<u32> {
@@ -788,7 +784,8 @@ pub fn move_pointer(
     held_keys: &crate::keyboard::HeldKeys,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<()> {
-    let _input_guard = INPUT_LOCK.acquire(&is_cancelled)?;
+    let session = crate::session::current();
+    let _input_guard = session.input_lock.acquire(&is_cancelled)?;
     move_pointer_unlocked(x, y, held_keys, &is_cancelled)
 }
 
@@ -819,7 +816,8 @@ pub fn click_at(
     is_cancelled: impl Fn() -> bool,
 ) -> Result<()> {
     pointer_button_code(button)?;
-    let _input_guard = INPUT_LOCK.acquire(&is_cancelled)?;
+    let session = crate::session::current();
+    let _input_guard = session.input_lock.acquire(&is_cancelled)?;
     click_at_unlocked(target, button, double, held_keys, &is_cancelled)
 }
 
@@ -853,7 +851,8 @@ pub fn scroll_at(
     held_keys: &crate::keyboard::HeldKeys,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<()> {
-    let _input_guard = INPUT_LOCK.acquire(&is_cancelled)?;
+    let session = crate::session::current();
+    let _input_guard = session.input_lock.acquire(&is_cancelled)?;
     scroll_at_unlocked(target, direction, amount, held_keys, &is_cancelled)
 }
 
@@ -899,7 +898,8 @@ pub fn drag_path(
 ) -> Result<()> {
     pointer_button_code(button)?;
     resolve_segment_durations(waypoints, global_duration_ms)?;
-    let _input_guard = INPUT_LOCK.acquire(&is_cancelled)?;
+    let session = crate::session::current();
+    let _input_guard = session.input_lock.acquire(&is_cancelled)?;
     drag_path_unlocked(
         waypoints,
         global_duration_ms,

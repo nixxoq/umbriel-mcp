@@ -229,7 +229,7 @@ fn read_frame(
 }
 
 pub fn available() -> bool {
-    let Ok(connection) = Connection::connect_to_env() else {
+    let Ok(connection) = crate::session::current().connect_wayland() else {
         return false;
     };
     let mut queue = connection.new_event_queue();
@@ -243,7 +243,7 @@ pub fn capture_until(window_id: &str, deadline: Option<Instant>) -> NativeCaptur
         if deadline.is_some_and(|limit| Instant::now() >= limit) {
             return Err(anyhow!("operation timed out"));
         }
-        let connection = match Connection::connect_to_env() {
+        let connection = match crate::session::current().connect_wayland() {
             Ok(connection) => connection,
             Err(error) => {
                 return Ok(NativeCapture::Unavailable(format!(

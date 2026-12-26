@@ -17,6 +17,7 @@ mod rules;
 mod saving;
 mod screen;
 mod seat;
+mod session;
 mod setting;
 mod steps;
 mod uninstall;
@@ -687,6 +688,19 @@ async fn run_input_blocking<T: Send + 'static>(
         .map_err(failed)
 }
 
+async fn run_in_session_blocking<T: Send + 'static>(
+    ctx: Arc<session::SessionContext>,
+    task: impl FnOnce(&session::SessionContext) -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, ErrorData> {
+    tokio::task::spawn_blocking(move || {
+        let ctx_ref = Arc::clone(&ctx);
+        session::with_session(ctx, || task(&ctx_ref))
+    })
+    .await
+    .map_err(|error| failed(anyhow::anyhow!("session task failed: {error}")))?
+    .map_err(failed)
+}
+
 fn crashed_tool_error(tool: &str, crash: tokio::task::JoinError) -> ErrorData {
     let reason = match crash.try_into_panic() {
         Ok(payload) => payload
@@ -718,15 +732,6 @@ fn setting_that_always_asks(key: &str, value: &serde_json::Value) -> Option<&'st
     }
 }
 
-fn start_program(launch: &approval::Launch) -> Result<(), ErrorData> {
-    match launch {
-        approval::Launch::App(command) => {
-            ipc::perform(&actions::CompositorAction::spawn(command)).map_err(failed)
-        }
-        approval::Launch::Action(action) => ipc::perform_text(action).map_err(failed),
-    }
-}
-
 fn acted(action: actions::CompositorAction) -> Result<String, ErrorData> {
     ipc::perform(&action).map_err(failed)?;
     Ok(format!("ok: {}", action.summary()))
@@ -744,6 +749,47 @@ fn refused(reason: String) -> ErrorData {
     ErrorData::invalid_request(reason, None)
 }
 
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+struct SessionRequest {
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct CreateVirtualDesktopRequest {
+    /// Optional name for the virtual desktop (1-32 ASCII letters, digits, '-' or '_'; auto-generated if omitted)
+    name: Option<String>,
+    /// "headless" (default, background compositor invisible on physical monitors) or "nested"
+    /// (visible window on the host desktop)
+    mode: Option<session::VirtualDesktopMode>,
+    /// Optional initial resolution, such as "1920x1080@60" or "1280x720"
+    resolution: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DestroyVirtualDesktopRequest {
+    /// Virtual desktop session id to stop and remove (cannot be "host")
+    session_id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct CreateVirtualOutputRequest {
+    /// Name for the new virtual output (e.g. "stream-1" or "vd-out")
+    name: String,
+    /// Optional mode as WIDTHxHEIGHT or WIDTHxHEIGHT@HZ (e.g. "1920x1080@60")
+    mode: Option<String>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DestroyVirtualOutputRequest {
+    /// Name of an existing virtual output to destroy (physical outputs are refused)
+    name: String,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct WindowFilter {
     /// Also include every field Umbriel reports (effects, tabs, scratchpad and so on); omit for
@@ -758,12 +804,16 @@ struct WindowFilter {
     app_id: Option<String>,
     /// Only list windows owned by this process id
     pid: Option<i64>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct DetailRequest {
     /// Also include every field Umbriel reports; omit for the brief form
     detail: Option<bool>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -772,18 +822,24 @@ struct WorkspaceTarget {
     workspace: String,
     /// Restrict the selection to this output, such as "HDMI-A-1"
     output: Option<String>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct WindowTarget {
     /// Window id from list_windows; omit to act on the focused window
     window_id: Option<String>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FocusedWindowGuard {
     /// Only act if this window has keyboard focus; otherwise nothing is done
     window_id: Option<String>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -792,6 +848,8 @@ struct FocusTarget {
     window_id: String,
     /// Also warp the pointer onto the window
     warp_cursor: Option<bool>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -800,6 +858,8 @@ struct ResizeRequest {
     edge: String,
     /// Signed fraction between -0.9 and 0.9
     delta: f64,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -807,12 +867,16 @@ struct RawAction {
     /// An action with its arguments as list_actions shows them, such as "overview-toggle" or
     /// "workspace-switch 2 --output DP-1"; the older "workspace-switch:2/DP-1" form also works
     action: String,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SpawnRequest {
     /// Command line to run
     command: String,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -827,6 +891,8 @@ struct PointerPosition {
     modifiers: Option<Vec<String>>,
     /// Optional non-modifier keys to hold during the move (e.g. "space")
     hold_keys: Option<Vec<String>>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -845,6 +911,8 @@ struct ClickRequest {
     modifiers: Option<Vec<String>>,
     /// Optional non-modifier keys to hold while clicking (e.g. "space")
     hold_keys: Option<Vec<String>>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -863,6 +931,8 @@ struct ScrollRequest {
     modifiers: Option<Vec<String>>,
     /// Optional non-modifier keys to hold while scrolling (e.g. "space")
     hold_keys: Option<Vec<String>>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -883,6 +953,8 @@ struct DragRequest {
     modifiers: Option<Vec<String>>,
     /// Optional non-modifier keys to hold while dragging (e.g. "space")
     hold_keys: Option<Vec<String>>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -898,6 +970,8 @@ struct GetPixelRequest {
     window_id: Option<String>,
     /// Square neighborhood width in native pixels: 1 (default), 3, or 5
     sample_size: Option<u32>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -908,6 +982,8 @@ struct TypeRequest {
     window_id: Option<String>,
     /// Delay between keystrokes in milliseconds
     delay_ms: Option<u32>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -916,6 +992,8 @@ struct KeyRequest {
     keys: String,
     /// Only press if this window has keyboard focus; otherwise nothing is pressed
     window_id: Option<String>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 use steps::RegionRequest;
@@ -1075,6 +1153,8 @@ struct CaptureRequest {
     /// then choose the whole screen, a monitor or a window. Leave false when you capture for your
     /// own purposes, so you are never kept waiting.
     ask_user_what_to_capture: Option<bool>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1092,6 +1172,8 @@ struct RecordingRequest {
     /// Stop automatically after this many seconds, 1 to 3600 (default 30). Pass the length the
     /// user asked for, if any.
     duration_seconds: Option<u32>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1106,6 +1188,8 @@ struct TextSearchRequest {
     region: Option<RegionRequest>,
     /// When true, match only standalone labels equal to target (ignoring prose occurrences)
     exact: Option<bool>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1122,6 +1206,8 @@ struct ClickTextRequest {
     exact: Option<bool>,
     /// 0-based match index from find_text_on_screen when multiple top-tier matches exist
     match_index: Option<usize>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1138,6 +1224,8 @@ struct TextWaitRequest {
     exact: Option<bool>,
     /// Give up after this many milliseconds (default 10000, at most 30000)
     timeout_ms: Option<u64>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1153,6 +1241,8 @@ struct ChangeWaitRequest {
     /// How long the picture must stay still to count as settled, in milliseconds (default 500,
     /// at most 5000)
     settle_ms: Option<u64>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1261,6 +1351,8 @@ struct ClipboardWriteRequest {
 struct LayoutRequest {
     /// scrolling, dwindle, master or stacking (floating on older Umbriel)
     mode: String,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1268,8 +1360,7 @@ struct UmbrielServer {
     profile: Profile,
     keep_backups: usize,
     pending_changes: Arc<approval::PendingChanges>,
-    recorder: Arc<recording::Recorder>,
-    watcher: Arc<watching::Watcher>,
+    sessions: Arc<session::SessionRegistry>,
     pending_launches: Arc<approval::PendingLaunches>,
     a11y: Arc<a11y::A11yStore>,
 }
@@ -1332,15 +1423,81 @@ impl UmbrielServer {
             profile,
             keep_backups: keep_backups as usize,
             pending_changes: Arc::default(),
-            recorder: Arc::default(),
-            watcher: Arc::default(),
+            sessions: Arc::default(),
             pending_launches: Arc::default(),
             a11y: Arc::default(),
         }
     }
 
-    async fn choose_target(
+    fn resolve_session(
         &self,
+        session_id: Option<&str>,
+    ) -> Result<Arc<session::SessionContext>, ErrorData> {
+        self.sessions
+            .resolve(session_id)
+            .map_err(|error| ErrorData::invalid_params(format!("{error:#}"), None))
+    }
+
+    fn in_session<T>(
+        &self,
+        session_id: Option<&str>,
+        f: impl FnOnce(&session::SessionContext) -> Result<T, ErrorData>,
+    ) -> Result<T, ErrorData> {
+        let ctx = self.resolve_session(session_id)?;
+        let ctx_ref = Arc::clone(&ctx);
+        session::with_session(ctx, || f(&ctx_ref))
+    }
+
+    async fn execute_launch(
+        &self,
+        launch: &approval::Launch,
+    ) -> Result<Option<serde_json::Value>, ErrorData> {
+        match launch {
+            approval::Launch::App {
+                command,
+                session_id,
+            } => {
+                let ctx = self.resolve_session(session_id.as_deref())?;
+                let cmd = command.clone();
+                run_in_session_blocking(ctx, move |_| {
+                    ipc::perform(&actions::CompositorAction::spawn(&cmd))
+                })
+                .await?;
+                Ok(None)
+            }
+            approval::Launch::Action { action, session_id } => {
+                let ctx = self.resolve_session(session_id.as_deref())?;
+                let act = action.clone();
+                run_in_session_blocking(ctx, move |_| ipc::perform_text(&act)).await?;
+                Ok(None)
+            }
+            approval::Launch::CreateVirtualDesktop {
+                name,
+                mode,
+                resolution,
+            } => {
+                let sessions = Arc::clone(&self.sessions);
+                let name = name.clone();
+                let mode = *mode;
+                let resolution = resolution.clone();
+                let value = run_input_blocking(move || {
+                    sessions.create_virtual_desktop(name.as_deref(), mode, resolution.as_deref())
+                })
+                .await?;
+                Ok(Some(value))
+            }
+            approval::Launch::DestroyVirtualDesktop { session_id } => {
+                let sessions = Arc::clone(&self.sessions);
+                let id = session_id.clone();
+                let value =
+                    run_input_blocking(move || sessions.destroy_virtual_desktop(&id)).await?;
+                Ok(Some(value))
+            }
+        }
+    }
+
+    async fn choose_target(
+        ctx: &Arc<session::SessionContext>,
         peer: &Peer<RoleServer>,
         output: &Option<String>,
         window_id: &Option<String>,
@@ -1357,11 +1514,13 @@ impl UmbrielServer {
             });
         }
         let ask_length = purpose == Purpose::Recording && seconds.is_none();
-        let choices = capture_target::capture_choices(
-            &ipc::listed("outputs"),
-            &ipc::listed("windows"),
-            purpose,
-        );
+        let choices = session::with_session(Arc::clone(ctx), || {
+            capture_target::capture_choices(
+                &ipc::listed("outputs"),
+                &ipc::listed("windows"),
+                purpose,
+            )
+        });
         match approval::ask_what_to_capture(peer, purpose, &choices, ask_length)
             .await
             .map_err(failed)?
@@ -1463,7 +1622,10 @@ impl UmbrielServer {
             .map_err(failed)?
         {
             approval::LaunchDecision::Start { asked } => {
-                start_program(&launch)?;
+                let maybe_value = self.execute_launch(&launch).await?;
+                if let Some(value) = maybe_value {
+                    return as_pretty_json(value);
+                }
                 let how = if asked {
                     ""
                 } else {
@@ -1478,6 +1640,7 @@ impl UmbrielServer {
 
     async fn area_to_capture(
         &self,
+        ctx: &Arc<session::SessionContext>,
         peer: &Peer<RoleServer>,
         request: &CaptureRequest,
     ) -> Result<Result<screen::Area, String>, ErrorData> {
@@ -1489,16 +1652,16 @@ impl UmbrielServer {
         if area != screen::Area::WholeScreen {
             return Ok(Ok(area));
         }
-        match self
-            .choose_target(
-                peer,
-                &None,
-                &None,
-                request.ask_user_what_to_capture,
-                Purpose::Screenshot,
-                None,
-            )
-            .await?
+        match Self::choose_target(
+            ctx,
+            peer,
+            &None,
+            &None,
+            request.ask_user_what_to_capture,
+            Purpose::Screenshot,
+            None,
+        )
+        .await?
         {
             Chosen::Target {
                 output, window_id, ..
@@ -1663,9 +1826,10 @@ impl UmbrielServer {
         &self,
         Parameters(filter): Parameters<WindowFilter>,
     ) -> Result<String, ErrorData> {
-        let all = ipc::windows().map_err(failed)?;
-        let kept: Vec<_> =
-            all.into_iter()
+        self.in_session(filter.session_id.as_deref(), |_| {
+            let all = ipc::windows().map_err(failed)?;
+            let kept: Vec<_> = all
+                .into_iter()
                 .filter(|entry| {
                     let field = |key: &str| entry.get(key).and_then(|v| v.as_str()).unwrap_or("");
                     filter
@@ -1684,21 +1848,27 @@ impl UmbrielServer {
                         })
                 })
                 .collect();
-        let keyboard_holder = seat::keyboard_holder_now();
-        let keyboard_focus = keyboard_holder.window_id();
-        let outputs = ipc::listed("outputs");
-        as_pretty_json(listing::shown(
-            serde_json::Value::Array(kept),
-            filter.detail.unwrap_or(false),
-            |window| listing::brief_window(window, keyboard_focus, &outputs),
-        ))
+            let keyboard_holder = seat::keyboard_holder_now();
+            let keyboard_focus = keyboard_holder.window_id();
+            let outputs = ipc::listed("outputs");
+            as_pretty_json(listing::shown(
+                serde_json::Value::Array(kept),
+                filter.detail.unwrap_or(false),
+                |window| listing::brief_window(window, keyboard_focus, &outputs),
+            ))
+        })
     }
 
     #[tool(
         description = "List this desktop's workspaces (ws) with monitor, index, layout, window count and focus. Each monitor has its own numbered workspaces."
     )]
-    fn list_workspaces(&self) -> Result<String, ErrorData> {
-        as_pretty_json(ipc::query("workspaces").map_err(failed)?)
+    fn list_workspaces(
+        &self,
+        Parameters(request): Parameters<SessionRequest>,
+    ) -> Result<String, ErrorData> {
+        self.in_session(request.session_id.as_deref(), |_| {
+            as_pretty_json(ipc::query("workspaces").map_err(failed)?)
+        })
     }
 
     #[tool(
@@ -1708,11 +1878,13 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<DetailRequest>,
     ) -> Result<String, ErrorData> {
-        as_pretty_json(listing::shown(
-            ipc::query("outputs").map_err(failed)?,
-            request.detail.unwrap_or(false),
-            listing::brief_output,
-        ))
+        self.in_session(request.session_id.as_deref(), |_| {
+            as_pretty_json(listing::shown(
+                ipc::query("outputs").map_err(failed)?,
+                request.detail.unwrap_or(false),
+                listing::brief_output,
+            ))
+        })
     }
 
     #[tool(
@@ -1722,26 +1894,38 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<DetailRequest>,
     ) -> Result<String, ErrorData> {
-        let focused = ipc::focused_window().map_err(failed)?;
-        let outputs = ipc::listed("outputs");
-        let keyboard_holder = seat::keyboard_holder_now();
-        as_pretty_json(listing::shown(
-            focused,
-            request.detail.unwrap_or(false),
-            |window| listing::brief_window(window, keyboard_holder.window_id(), &outputs),
-        ))
+        self.in_session(request.session_id.as_deref(), |_| {
+            let focused = ipc::focused_window().map_err(failed)?;
+            let outputs = ipc::listed("outputs");
+            let keyboard_holder = seat::keyboard_holder_now();
+            as_pretty_json(listing::shown(
+                focused,
+                request.detail.unwrap_or(false),
+                |window| listing::brief_window(window, keyboard_holder.window_id(), &outputs),
+            ))
+        })
     }
 
     #[tool(
         description = "Report what can block input on this desktop: whether the session is locked, which window, layer surface or lock screen holds the keyboard, layer surfaces that take the keyboard exclusively, whether the overview is open and whether focus follows the mouse. Use it when focus_window, typing or a click had no effect, to tell \"blocked\" apart from \"nothing happened\". It also lists what Umbriel does not report, such as pointer grabs."
     )]
-    fn input_state(&self) -> Result<String, ErrorData> {
-        as_pretty_json(seat::input_state())
+    fn input_state(
+        &self,
+        Parameters(request): Parameters<SessionRequest>,
+    ) -> Result<String, ErrorData> {
+        self.in_session(request.session_id.as_deref(), |_| {
+            as_pretty_json(seat::input_state())
+        })
     }
 
     #[tool(description = "List layer-shell surfaces such as bars, panels and wallpapers.")]
-    fn list_layers(&self) -> Result<String, ErrorData> {
-        as_pretty_json(ipc::query("layers").map_err(failed)?)
+    fn list_layers(
+        &self,
+        Parameters(request): Parameters<SessionRequest>,
+    ) -> Result<String, ErrorData> {
+        self.in_session(request.session_id.as_deref(), |_| {
+            as_pretty_json(ipc::query("layers").map_err(failed)?)
+        })
     }
 
     #[tool(
@@ -1751,11 +1935,13 @@ impl UmbrielServer {
         &self,
         Parameters(target): Parameters<WorkspaceTarget>,
     ) -> Result<String, ErrorData> {
-        acted(actions::CompositorAction::on_workspace(
-            "workspace-switch",
-            &target.workspace,
-            target.output.as_deref(),
-        ))
+        self.in_session(target.session_id.as_deref(), |_| {
+            acted(actions::CompositorAction::on_workspace(
+                "workspace-switch",
+                &target.workspace,
+                target.output.as_deref(),
+            ))
+        })
     }
 
     #[tool(
@@ -1765,14 +1951,13 @@ impl UmbrielServer {
         &self,
         Parameters(target): Parameters<FocusTarget>,
     ) -> Result<String, ErrorData> {
+        let ctx = self.resolve_session(target.session_id.as_deref())?;
         let warp_cursor = target.warp_cursor.unwrap_or(false);
         let window_id = target.window_id.trim().to_owned();
-        tokio::task::spawn_blocking(move || {
+        run_in_session_blocking(ctx, move |_| {
             focus_window_and_settle(&window_id, warp_cursor, true, None)
         })
         .await
-        .map_err(|error| failed(anyhow::anyhow!("the focus check failed: {error}")))?
-        .map_err(failed)
     }
 
     #[tool(description = "Ask a window to close; acts on the focused window when no id is given.")]
@@ -1780,10 +1965,12 @@ impl UmbrielServer {
         &self,
         Parameters(target): Parameters<WindowTarget>,
     ) -> Result<String, ErrorData> {
-        acted(actions::CompositorAction::on_window(
-            "window-close",
-            target.window_id.as_deref(),
-        ))
+        self.in_session(target.session_id.as_deref(), |_| {
+            acted(actions::CompositorAction::on_window(
+                "window-close",
+                target.window_id.as_deref(),
+            ))
+        })
     }
 
     #[tool(
@@ -1793,10 +1980,12 @@ impl UmbrielServer {
         &self,
         Parameters(target): Parameters<WindowTarget>,
     ) -> Result<String, ErrorData> {
-        acted(actions::CompositorAction::on_window(
-            "window-kill",
-            target.window_id.as_deref(),
-        ))
+        self.in_session(target.session_id.as_deref(), |_| {
+            acted(actions::CompositorAction::on_window(
+                "window-kill",
+                target.window_id.as_deref(),
+            ))
+        })
     }
 
     #[tool(
@@ -1806,11 +1995,13 @@ impl UmbrielServer {
         &self,
         Parameters(target): Parameters<WorkspaceTarget>,
     ) -> Result<String, ErrorData> {
-        acted(actions::CompositorAction::on_workspace(
-            "window-move-to-workspace",
-            &target.workspace,
-            target.output.as_deref(),
-        ))
+        self.in_session(target.session_id.as_deref(), |_| {
+            acted(actions::CompositorAction::on_workspace(
+                "window-move-to-workspace",
+                &target.workspace,
+                target.output.as_deref(),
+            ))
+        })
     }
 
     #[tool(
@@ -1820,10 +2011,12 @@ impl UmbrielServer {
         &self,
         Parameters(guard): Parameters<FocusedWindowGuard>,
     ) -> Result<String, ErrorData> {
-        if let Some(id) = &guard.window_id {
-            require_keyboard_focus(id, "nothing was toggled")?;
-        }
-        acted(actions::CompositorAction::plain("window-toggle-fullscreen"))
+        self.in_session(guard.session_id.as_deref(), |_| {
+            if let Some(id) = &guard.window_id {
+                require_keyboard_focus(id, "nothing was toggled")?;
+            }
+            acted(actions::CompositorAction::plain("window-toggle-fullscreen"))
+        })
     }
 
     #[tool(description = "Float or tile a window; acts on the focused window when no id is given.")]
@@ -1831,10 +2024,12 @@ impl UmbrielServer {
         &self,
         Parameters(target): Parameters<WindowTarget>,
     ) -> Result<String, ErrorData> {
-        acted(actions::CompositorAction::on_window(
-            "window-toggle-floating",
-            target.window_id.as_deref(),
-        ))
+        self.in_session(target.session_id.as_deref(), |_| {
+            acted(actions::CompositorAction::on_window(
+                "window-toggle-floating",
+                target.window_id.as_deref(),
+            ))
+        })
     }
 
     #[tool(
@@ -1844,19 +2039,21 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<ResizeRequest>,
     ) -> Result<String, ErrorData> {
-        let verb = match request.edge.as_str() {
-            "left" => "window-modify-width-left",
-            "right" => "window-modify-width-right",
-            "up" => "window-modify-height-up",
-            "down" => "window-modify-height-down",
-            other => {
-                return Err(ErrorData::invalid_params(
-                    format!("unknown edge {other}; expected left, right, up or down"),
-                    None,
-                ));
-            }
-        };
-        acted(actions::CompositorAction::by_delta(verb, request.delta))
+        self.in_session(request.session_id.as_deref(), |_| {
+            let verb = match request.edge.as_str() {
+                "left" => "window-modify-width-left",
+                "right" => "window-modify-width-right",
+                "up" => "window-modify-height-up",
+                "down" => "window-modify-height-down",
+                other => {
+                    return Err(ErrorData::invalid_params(
+                        format!("unknown edge {other}; expected left, right, up or down"),
+                        None,
+                    ));
+                }
+            };
+            acted(actions::CompositorAction::by_delta(verb, request.delta))
+        })
     }
 
     #[tool(
@@ -1866,16 +2063,128 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<LayoutRequest>,
     ) -> Result<String, ErrorData> {
-        acted(actions::CompositorAction::set_layout(&request.mode))
+        self.in_session(request.session_id.as_deref(), |_| {
+            acted(actions::CompositorAction::set_layout(&request.mode))
+        })
     }
 
     #[tool(description = "Toggle the workspace overview.")]
-    fn toggle_overview(&self) -> Result<String, ErrorData> {
-        acted(actions::CompositorAction::plain("overview-toggle"))
+    fn toggle_overview(
+        &self,
+        Parameters(request): Parameters<SessionRequest>,
+    ) -> Result<String, ErrorData> {
+        self.in_session(request.session_id.as_deref(), |_| {
+            acted(actions::CompositorAction::plain("overview-toggle"))
+        })
     }
 
     #[tool(
-        description = "Launch a command through the compositor with an activation token. The user is asked first unless they allowed starting programs for the rest of this session.",
+        description = "List active desktop sessions: the physical \"host\" desktop and any managed isolated virtual desktops created with create_virtual_desktop."
+    )]
+    fn list_virtual_desktops(&self) -> Result<String, ErrorData> {
+        as_pretty_json(self.sessions.list())
+    }
+
+    #[tool(
+        description = "Create an isolated virtual Umbriel desktop session with its own Wayland display, IPC socket, independent cursor, keyboard focus, and workspaces so automation can run concurrently without touching the user's physical mouse or keyboard. Supports mode=\"headless\" (default, invisible background) or mode=\"nested\" (visible window on the host desktop). Requires the full profile and user approval.",
+        annotations(destructive_hint = true)
+    )]
+    async fn create_virtual_desktop(
+        &self,
+        peer: Peer<RoleServer>,
+        Parameters(request): Parameters<CreateVirtualDesktopRequest>,
+    ) -> Result<String, ErrorData> {
+        if let Some(name) = request.name.as_deref() {
+            session::validate_session_name(name)
+                .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        }
+        if let Some(res) = request.resolution.as_deref() {
+            session::validate_output_mode(res)
+                .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        }
+        let mode = request.mode.unwrap_or_default();
+        self.launch_after_asking(
+            &peer,
+            approval::Launch::CreateVirtualDesktop {
+                name: request.name,
+                mode,
+                resolution: request.resolution,
+            },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Stop and remove a managed virtual desktop session created with create_virtual_desktop. Refuses \"host\". Requires the full profile and user approval.",
+        annotations(destructive_hint = true)
+    )]
+    async fn destroy_virtual_desktop(
+        &self,
+        peer: Peer<RoleServer>,
+        Parameters(request): Parameters<DestroyVirtualDesktopRequest>,
+    ) -> Result<String, ErrorData> {
+        let id = request.session_id.trim().to_owned();
+        if id.is_empty() || id.eq_ignore_ascii_case(session::HOST_SESSION_ID) {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "cannot destroy the {:?} desktop session",
+                    session::HOST_SESSION_ID
+                ),
+                None,
+            ));
+        }
+        self.resolve_session(Some(&id))?;
+        self.launch_after_asking(
+            &peer,
+            approval::Launch::DestroyVirtualDesktop { session_id: id },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Create a virtual monitor (output) inside the host desktop or a virtual desktop session via Umbriel's output-create IPC command."
+    )]
+    fn create_virtual_output(
+        &self,
+        Parameters(request): Parameters<CreateVirtualOutputRequest>,
+    ) -> Result<String, ErrorData> {
+        session::validate_output_name(&request.name)
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        if let Some(mode) = request.mode.as_deref() {
+            session::validate_output_mode(mode)
+                .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        }
+        self.in_session(request.session_id.as_deref(), |_| {
+            let created = ipc::create_virtual_output(&request.name, request.mode.as_deref())
+                .map_err(failed)?;
+            as_pretty_json(serde_json::json!({
+                "created": created,
+                "name": request.name.trim(),
+                "mode": request.mode.as_deref().map(str::trim),
+            }))
+        })
+    }
+
+    #[tool(
+        description = "Destroy a virtual monitor (output) via Umbriel's output-destroy IPC command. Physical monitors are refused by Umbriel."
+    )]
+    fn destroy_virtual_output(
+        &self,
+        Parameters(request): Parameters<DestroyVirtualOutputRequest>,
+    ) -> Result<String, ErrorData> {
+        session::validate_output_name(&request.name)
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        self.in_session(request.session_id.as_deref(), |_| {
+            ipc::destroy_virtual_output(&request.name).map_err(failed)?;
+            Ok(format!(
+                "destroyed virtual output {:?}",
+                request.name.trim()
+            ))
+        })
+    }
+
+    #[tool(
+        description = "Launch a command through the compositor with an activation token. Pass session_id to launch inside an isolated virtual desktop. The user is asked first unless they allowed starting programs for the rest of this session.",
         annotations(destructive_hint = true)
     )]
     async fn launch_app(
@@ -1883,8 +2192,15 @@ impl UmbrielServer {
         peer: Peer<RoleServer>,
         Parameters(request): Parameters<SpawnRequest>,
     ) -> Result<String, ErrorData> {
-        self.launch_after_asking(&peer, approval::Launch::App(request.command))
-            .await
+        self.resolve_session(request.session_id.as_deref())?;
+        self.launch_after_asking(
+            &peer,
+            approval::Launch::App {
+                command: request.command,
+                session_id: request.session_id,
+            },
+        )
+        .await
     }
 
     #[tool(
@@ -1899,20 +2215,29 @@ impl UmbrielServer {
         self.profile
             .permit_action("run_action", &request.action)
             .map_err(refused)?;
+        self.resolve_session(request.session_id.as_deref())?;
         if profile::is_spawn_action(&request.action) {
             return self
-                .launch_after_asking(&peer, approval::Launch::Action(request.action))
+                .launch_after_asking(
+                    &peer,
+                    approval::Launch::Action {
+                        action: request.action,
+                        session_id: request.session_id,
+                    },
+                )
                 .await;
         }
-        ipc::perform_text(&request.action).map_err(failed)?;
-        Ok(format!("ok: {}", request.action.trim()))
+        self.in_session(request.session_id.as_deref(), |_| {
+            ipc::perform_text(&request.action).map_err(failed)?;
+            Ok(format!("ok: {}", request.action.trim()))
+        })
     }
 
     #[tool(
-        description = "Start a program the user has explicitly agreed to, using the confirmation code launch_app or run_action returned. Only call this after asking the user and getting their yes; never on their behalf.",
+        description = "Start a program or virtual desktop operation the user has explicitly agreed to, using the confirmation code returned by launch_app, run_action, create_virtual_desktop, or destroy_virtual_desktop. Only call this after asking the user and getting their yes; never on their behalf.",
         annotations(destructive_hint = true)
     )]
-    fn confirm_launch(
+    async fn confirm_launch(
         &self,
         Parameters(request): Parameters<LaunchConfirmation>,
     ) -> Result<String, ErrorData> {
@@ -1923,7 +2248,9 @@ impl UmbrielServer {
         if request.allow_rest_of_session == Some(true) {
             self.pending_launches.allow_rest_of_session();
         }
-        start_program(&launch)?;
+        if let Some(value) = self.execute_launch(&launch).await? {
+            return as_pretty_json(value);
+        }
         Ok(format!("Started {:?}.", launch.program()))
     }
 
@@ -1950,12 +2277,14 @@ impl UmbrielServer {
         context: RequestContext<RoleServer>,
         Parameters(position): Parameters<PointerPosition>,
     ) -> Result<String, ErrorData> {
+        let ctx = self.resolve_session(position.session_id.as_deref())?;
         let held =
             parse_held_keys_param(position.modifiers.as_deref(), position.hold_keys.as_deref())?;
-        let (x, y) =
-            resolve_move_point(position.window_id.as_deref(), position.x, position.y, None)?;
+        let (x, y) = session::with_session(Arc::clone(&ctx), || {
+            resolve_move_point(position.window_id.as_deref(), position.x, position.y, None)
+        })?;
         let ct = context.ct;
-        run_input_blocking(move || {
+        run_in_session_blocking(ctx, move |_| {
             input::move_pointer(x, y, &held, move || ct.is_cancelled())
                 .with_context(|| format!("could not move the pointer to screen ({x}, {y})"))
         })
@@ -1971,14 +2300,16 @@ impl UmbrielServer {
         context: RequestContext<RoleServer>,
         Parameters(request): Parameters<ClickRequest>,
     ) -> Result<String, ErrorData> {
+        let ctx = self.resolve_session(request.session_id.as_deref())?;
         let button = request.button.unwrap_or_else(|| "left".to_string());
         let double = request.double.unwrap_or(false);
         let held =
             parse_held_keys_param(request.modifiers.as_deref(), request.hold_keys.as_deref())?;
-        let (target, layer_note) =
-            pointer_target_noted(request.window_id.as_deref(), request.x, request.y)?;
+        let (target, layer_note) = session::with_session(Arc::clone(&ctx), || {
+            pointer_target_noted(request.window_id.as_deref(), request.x, request.y)
+        })?;
         let (ct, button_name) = (context.ct, button.clone());
-        run_input_blocking(move || {
+        let focus = run_in_session_blocking(ctx, move |_| {
             input::click_at(target, &button_name, double, &held, move || {
                 ct.is_cancelled()
             })
@@ -1987,17 +2318,15 @@ impl UmbrielServer {
                     e.context(format!("could not move the pointer to screen ({x}, {y})"))
                 }
                 None => e,
-            })
+            })?;
+            Ok(focus_report())
         })
         .await?;
         let place = target
             .map(|(x, y)| format!(" at screen ({x}, {y})"))
             .unwrap_or_default();
         let note_suffix = layer_note.map(|n| format!(" [{n}]")).unwrap_or_default();
-        Ok(format!(
-            "clicked {button}{place}. {}{note_suffix}",
-            focus_report()
-        ))
+        Ok(format!("clicked {button}{place}. {focus}{note_suffix}"))
     }
 
     #[tool(
@@ -2008,14 +2337,16 @@ impl UmbrielServer {
         context: RequestContext<RoleServer>,
         Parameters(request): Parameters<ScrollRequest>,
     ) -> Result<String, ErrorData> {
+        let ctx = self.resolve_session(request.session_id.as_deref())?;
         let direction = request.direction.unwrap_or_else(|| "down".to_string());
         let amount = request.amount.unwrap_or(3);
         let held =
             parse_held_keys_param(request.modifiers.as_deref(), request.hold_keys.as_deref())?;
-        let (target, layer_note) =
-            pointer_target_noted(request.window_id.as_deref(), request.x, request.y)?;
+        let (target, layer_note) = session::with_session(Arc::clone(&ctx), || {
+            pointer_target_noted(request.window_id.as_deref(), request.x, request.y)
+        })?;
         let (ct, direction_name) = (context.ct, direction.clone());
-        run_input_blocking(move || {
+        run_in_session_blocking(ctx, move |_| {
             input::scroll_at(target, &direction_name, amount, &held, move || {
                 ct.is_cancelled()
             })
@@ -2039,6 +2370,7 @@ impl UmbrielServer {
         context: RequestContext<RoleServer>,
         Parameters(request): Parameters<DragRequest>,
     ) -> Result<String, ErrorData> {
+        let ctx = self.resolve_session(request.session_id.as_deref())?;
         let button = request.button.unwrap_or_else(|| "left".to_string());
         let held =
             parse_held_keys_param(request.modifiers.as_deref(), request.hold_keys.as_deref())?;
@@ -2050,11 +2382,12 @@ impl UmbrielServer {
             request.points.as_deref(),
         )
         .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
-        let (monitor, screen_waypoints) =
-            prepare_drag_target(request.window_id.as_deref(), raw_waypoints, None)?;
+        let (monitor, screen_waypoints) = session::with_session(Arc::clone(&ctx), || {
+            prepare_drag_target(request.window_id.as_deref(), raw_waypoints, None)
+        })?;
         let (first, last) = (screen_waypoints[0], *screen_waypoints.last().unwrap());
         let (ct, button_name) = (context.ct, button.clone());
-        run_input_blocking(move || {
+        let focus = run_in_session_blocking(ctx, move |_| {
             input::drag_path(
                 &screen_waypoints,
                 request.duration_ms,
@@ -2072,16 +2405,13 @@ impl UmbrielServer {
                     "could not drag from screen ({}, {}) to ({}, {})",
                     first.x, first.y, last.x, last.y
                 )
-            })
+            })?;
+            Ok(focus_report())
         })
         .await?;
         Ok(format!(
-            "dragged {button} from {},{} to {},{}. {}",
-            first.x,
-            first.y,
-            last.x,
-            last.y,
-            focus_report()
+            "dragged {button} from {},{} to {},{}. {focus}",
+            first.x, first.y, last.x, last.y
         ))
     }
 
@@ -2093,15 +2423,18 @@ impl UmbrielServer {
         context: RequestContext<RoleServer>,
         Parameters(request): Parameters<TypeRequest>,
     ) -> Result<String, ErrorData> {
+        let ctx = self.resolve_session(request.session_id.as_deref())?;
         if let Some(id) = &request.window_id {
-            require_keyboard_focus(id, "nothing was typed")?;
+            session::with_session(Arc::clone(&ctx), || {
+                require_keyboard_focus(id, "nothing was typed")
+            })?;
         }
         let count = request.text.chars().count();
         let text = request.text;
         let delay_ms = request.delay_ms.unwrap_or(0);
         let window_id = request.window_id;
         let ct = context.ct;
-        run_input_blocking(move || {
+        let focus = run_in_session_blocking(ctx, move |_| {
             input::type_text(
                 &text,
                 delay_ms,
@@ -2110,10 +2443,11 @@ impl UmbrielServer {
                     Some(id) => verify_keyboard_target(id),
                     None => Ok(()),
                 },
-            )
+            )?;
+            Ok(focus_report())
         })
         .await?;
-        Ok(format!("typed {count} characters. {}", focus_report()))
+        Ok(format!("typed {count} characters. {focus}"))
     }
 
     #[tool(
@@ -2124,14 +2458,21 @@ impl UmbrielServer {
         context: RequestContext<RoleServer>,
         Parameters(request): Parameters<KeyRequest>,
     ) -> Result<String, ErrorData> {
+        let ctx = self.resolve_session(request.session_id.as_deref())?;
         if let Some(id) = &request.window_id {
-            require_keyboard_focus(id, "nothing was pressed")?;
+            session::with_session(Arc::clone(&ctx), || {
+                require_keyboard_focus(id, "nothing was pressed")
+            })?;
         }
         let keys = request.keys;
         let pressed = keys.clone();
         let ct = context.ct;
-        run_input_blocking(move || input::press_keys(&pressed, move || ct.is_cancelled())).await?;
-        Ok(format!("pressed {keys}. {}", focus_report()))
+        let focus = run_in_session_blocking(ctx, move |_| {
+            input::press_keys(&pressed, move || ct.is_cancelled())?;
+            Ok(focus_report())
+        })
+        .await?;
+        Ok(format!("pressed {keys}. {focus}"))
     }
 
     #[tool(
@@ -2141,6 +2482,7 @@ impl UmbrielServer {
         &self,
         Parameters(request): Parameters<GetPixelRequest>,
     ) -> Result<CallToolResult, ErrorData> {
+        let ctx = self.resolve_session(request.session_id.as_deref())?;
         let sample_size = request.sample_size.unwrap_or(1);
         screen::validate_sample_size(sample_size)
             .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
@@ -2159,7 +2501,7 @@ impl UmbrielServer {
         };
         let (x, y) = (request.x, request.y);
         let win_for_call = window_id.clone();
-        let read = run_input_blocking(move || {
+        let read = run_in_session_blocking(ctx, move |_| {
             screen::sample_pixel_at(win_for_call.as_deref(), x, y, sample_size, None)
         })
         .await?;
@@ -2179,12 +2521,15 @@ impl UmbrielServer {
         context: RequestContext<RoleServer>,
         Parameters(request): Parameters<steps::RunStepsRequest>,
     ) -> Result<CallToolResult, ErrorData> {
+        let ctx = self.resolve_session(request.session_id.as_deref())?;
         steps::validate_batch(&request, self.profile)
             .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
         let ct = context.ct;
-        let watcher = Arc::clone(&self.watcher);
         tokio::task::spawn_blocking(move || {
-            execute_batch(request, &watcher, move || ct.is_cancelled())
+            let watcher = Arc::clone(&ctx.watcher);
+            session::with_session(ctx, || {
+                execute_batch(request, &watcher, move || ct.is_cancelled())
+            })
         })
         .await
         .map_err(|error| failed(anyhow::anyhow!("run_steps task failed: {error}")))
@@ -2198,12 +2543,17 @@ impl UmbrielServer {
         peer: Peer<RoleServer>,
         Parameters(request): Parameters<CaptureRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        let area = match self.area_to_capture(&peer, &request).await? {
+        let ctx = self.resolve_session(request.session_id.as_deref())?;
+        let area = match self.area_to_capture(&ctx, &peer, &request).await? {
             Ok(area) => area,
             Err(message) => return Ok(CallToolResult::success(vec![ContentBlock::text(message)])),
         };
         let max_width = request.max_width.unwrap_or(screen::DEFAULT_MAX_WIDTH);
-        let (shot, notes) = self.watcher.capture(&area, max_width).map_err(failed)?;
+        let capture_area = area.clone();
+        let (shot, notes) = run_in_session_blocking(ctx, move |sess| {
+            sess.watcher.capture(&capture_area, max_width)
+        })
+        .await?;
         let saved_to = saved_where(request.save_to.as_deref(), &shot)?;
         let result = CallToolResult::success(vec![
             ContentBlock::image(
@@ -2231,16 +2581,18 @@ impl UmbrielServer {
         peer: Peer<RoleServer>,
         Parameters(request): Parameters<CaptureRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        let area = match self.area_to_capture(&peer, &request).await? {
+        let ctx = self.resolve_session(request.session_id.as_deref())?;
+        let area = match self.area_to_capture(&ctx, &peer, &request).await? {
             Ok(area) => area,
             Err(message) => return Ok(CallToolResult::success(vec![ContentBlock::text(message)])),
         };
         let max_width = request.max_width.unwrap_or(screen::DEFAULT_MAX_WIDTH);
-        let (shot, notes) = self.watcher.capture(&area, max_width).map_err(failed)?;
+        let capture_area = area.clone();
         let ct = context.ct;
-        let (shot, recognised) = run_input_blocking(move || {
+        let (shot, notes, recognised) = run_in_session_blocking(ctx, move |sess| {
+            let (shot, notes) = sess.watcher.capture(&capture_area, max_width)?;
             let text = shot.read_text_cancellable(&|| ct.is_cancelled())?;
-            Ok((shot, text))
+            Ok((shot, notes, text))
         })
         .await?;
         let saved_to = saved_where(request.save_to.as_deref(), &shot)?;
@@ -2269,14 +2621,14 @@ impl UmbrielServer {
         context: RequestContext<RoleServer>,
         Parameters(request): Parameters<TextSearchRequest>,
     ) -> Result<CallToolResult, ErrorData> {
+        let ctx = self.resolve_session(request.session_id.as_deref())?;
         let area = area_from(request.output, request.window_id, request.region)?;
-        let (shot, _) = self
-            .watcher
-            .capture(&area, screen::DEFAULT_MAX_WIDTH)
-            .map_err(failed)?;
         let exact = request.exact.unwrap_or(false);
-        let (ct, target_text) = (context.ct, request.target.clone());
-        let (shot, found) = run_input_blocking(move || {
+        let (ct, target_text, capture_area) = (context.ct, request.target.clone(), area.clone());
+        let (shot, found) = run_in_session_blocking(ctx, move |sess| {
+            let (shot, _) = sess
+                .watcher
+                .capture(&capture_area, screen::DEFAULT_MAX_WIDTH)?;
             let hits = shot.find_text_cancellable(&target_text, exact, &|| ct.is_cancelled())?;
             Ok((shot, hits))
         })
@@ -2307,11 +2659,14 @@ impl UmbrielServer {
         context: RequestContext<RoleServer>,
         Parameters(request): Parameters<ClickTextRequest>,
     ) -> Result<String, ErrorData> {
+        let ctx = self.resolve_session(request.session_id.as_deref())?;
         let area = area_from(request.output, request.window_id, request.region)?;
-        let (shot, _) = self
-            .watcher
-            .capture(&area, screen::DEFAULT_MAX_WIDTH)
-            .map_err(failed)?;
+        let capture_area = area.clone();
+        let (shot, _) = run_in_session_blocking(Arc::clone(&ctx), move |sess| {
+            sess.watcher
+                .capture(&capture_area, screen::DEFAULT_MAX_WIDTH)
+        })
+        .await?;
         if !shot.shown_on_screen {
             return Err(ErrorData::invalid_params(
                 format!(
@@ -2393,13 +2748,15 @@ impl UmbrielServer {
         };
         let (x, y) = shot.screen_point(best.center_x, best.center_y);
         let layer_note = if let screen::Area::Window(id) = &area {
-            let placement = ipc::window_placement(id).map_err(failed)?;
-            refuse_unreachable_point_noted(id, &placement, x, y, None)?
+            session::with_session(Arc::clone(&ctx), || {
+                let placement = ipc::window_placement(id).map_err(failed)?;
+                refuse_unreachable_point_noted(id, &placement, x, y, None)
+            })?
         } else {
             None
         };
         let ct = context.ct;
-        run_input_blocking(move || {
+        let focus = run_in_session_blocking(ctx, move |_| {
             input::click_at(
                 Some((x as i32, y as i32)),
                 "left",
@@ -2407,15 +2764,15 @@ impl UmbrielServer {
                 &keyboard::HeldKeys::default(),
                 move || ct.is_cancelled(),
             )
-            .with_context(|| format!("could not move the pointer to screen ({x}, {y})"))
+            .with_context(|| format!("could not move the pointer to screen ({x}, {y})"))?;
+            Ok(focus_report())
         })
         .await?;
         let note_suffix = layer_note.map(|n| format!(" [{n}]")).unwrap_or_default();
         Ok(format!(
-            "clicked {:?} ({}) at ({x}, {y}). {}{note_suffix}",
+            "clicked {:?} ({}) at ({x}, {y}). {focus}{note_suffix}",
             best.text,
-            best.match_kind.as_str(),
-            focus_report()
+            best.match_kind.as_str()
         ))
     }
 
@@ -2427,19 +2784,19 @@ impl UmbrielServer {
         context: RequestContext<RoleServer>,
         Parameters(request): Parameters<TextWaitRequest>,
     ) -> Result<CallToolResult, ErrorData> {
+        let ctx = self.resolve_session(request.session_id.as_deref())?;
         let area = area_from(request.output, request.window_id, request.region)?;
         let timeout = watching::bounded(
             request.timeout_ms,
             watching::DEFAULT_WAIT,
             watching::LONGEST_WAIT,
         );
-        let watcher = Arc::clone(&self.watcher);
         let target = request.target.clone();
         let exact = request.exact.unwrap_or(false);
         let waited_area = area.clone();
         let ct = context.ct;
-        let outcome = tokio::task::spawn_blocking(move || {
-            watcher.wait_for_text_with(
+        let outcome = run_in_session_blocking(ctx, move |sess| {
+            sess.watcher.wait_for_text_with(
                 &waited_area,
                 &target,
                 timeout,
@@ -2448,9 +2805,7 @@ impl UmbrielServer {
                 &|| ct.is_cancelled(),
             )
         })
-        .await
-        .map_err(|cause| failed(cause.into()))?
-        .map_err(failed)?;
+        .await?;
         let (text, facts) = match outcome {
             watching::TextWait::Found {
                 matches,
@@ -2505,6 +2860,7 @@ impl UmbrielServer {
         context: RequestContext<RoleServer>,
         Parameters(request): Parameters<ChangeWaitRequest>,
     ) -> Result<CallToolResult, ErrorData> {
+        let ctx = self.resolve_session(request.session_id.as_deref())?;
         let area = area_from(request.output, request.window_id, request.region)?;
         let timeout = watching::bounded(
             request.timeout_ms,
@@ -2516,11 +2872,10 @@ impl UmbrielServer {
             watching::DEFAULT_SETTLE,
             watching::LONGEST_SETTLE,
         );
-        let watcher = Arc::clone(&self.watcher);
         let waited_area = area.clone();
         let ct = context.ct;
-        let outcome = tokio::task::spawn_blocking(move || {
-            watcher.wait_for_change_with(
+        let outcome = run_in_session_blocking(ctx, move |sess| {
+            sess.watcher.wait_for_change_with(
                 &waited_area,
                 timeout,
                 settle,
@@ -2528,9 +2883,7 @@ impl UmbrielServer {
                 &|| ct.is_cancelled(),
             )
         })
-        .await
-        .map_err(|cause| failed(cause.into()))?
-        .map_err(failed)?;
+        .await?;
         let (shot, notes, summary, change) = match outcome {
             watching::ChangeWait::Settled {
                 shot,
@@ -2814,6 +3167,7 @@ impl UmbrielServer {
         peer: Peer<RoleServer>,
         Parameters(request): Parameters<RecordingRequest>,
     ) -> Result<String, ErrorData> {
+        let ctx = self.resolve_session(request.session_id.as_deref())?;
         let longest = capture_target::LONGEST_RECORDING_SECONDS;
         if let Some(seconds) = request.duration_seconds
             && !(1..=longest).contains(&seconds)
@@ -2823,16 +3177,16 @@ impl UmbrielServer {
                 None,
             ));
         }
-        let (output, window_id, seconds) = match self
-            .choose_target(
-                &peer,
-                &request.output,
-                &request.window_id,
-                request.ask_user_what_to_capture,
-                Purpose::Recording,
-                request.duration_seconds,
-            )
-            .await?
+        let (output, window_id, seconds) = match Self::choose_target(
+            &ctx,
+            &peer,
+            &request.output,
+            &request.window_id,
+            request.ask_user_what_to_capture,
+            Purpose::Recording,
+            request.duration_seconds,
+        )
+        .await?
         {
             Chosen::Target {
                 output,
@@ -2845,16 +3199,16 @@ impl UmbrielServer {
             ),
             Chosen::Nothing(message) => return Ok(message),
         };
-        let (area, description) = recording_area(output, window_id).map_err(failed)?;
-        let recorder = Arc::clone(&self.recorder);
+        let (area, description) = session::with_session(Arc::clone(&ctx), || {
+            recording_area(output, window_id).map_err(failed)
+        })?;
         let audio = request.audio.unwrap_or(false);
         let started_description = description.clone();
-        let started =
-            tokio::task::spawn_blocking(move || recorder.start(area, started_description, audio))
-                .await
-                .map_err(|error| failed(anyhow::anyhow!("the recorder task failed: {error}")))?
-                .map_err(failed)?;
-        let recorder = Arc::clone(&self.recorder);
+        let started = run_in_session_blocking(Arc::clone(&ctx), move |sess| {
+            sess.recorder.start(area, started_description, audio)
+        })
+        .await?;
+        let recorder = Arc::clone(&ctx.recorder);
         let id = started.id;
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(u64::from(seconds))).await;
@@ -2874,12 +3228,12 @@ impl UmbrielServer {
     }
 
     #[tool(description = "Stop the current screen recording and report where the video was saved.")]
-    async fn stop_recording(&self) -> Result<String, ErrorData> {
-        let recorder = Arc::clone(&self.recorder);
-        tokio::task::spawn_blocking(move || recorder.stop())
-            .await
-            .map_err(|error| failed(anyhow::anyhow!("the recorder task failed: {error}")))?
-            .map_err(failed)
+    async fn stop_recording(
+        &self,
+        Parameters(request): Parameters<SessionRequest>,
+    ) -> Result<String, ErrorData> {
+        let ctx = self.resolve_session(request.session_id.as_deref())?;
+        run_in_session_blocking(ctx, move |sess| sess.recorder.stop()).await
     }
 
     #[tool(
@@ -3070,7 +3424,8 @@ impl UmbrielServer {
         let ct = context.ct;
         let (action_used, details) = self
             .run_a11y(move |store, backend| {
-                let _guard = input::INPUT_LOCK.acquire(&|| ct.is_cancelled())?;
+                let active_session = session::current();
+                let _guard = active_session.input_lock.acquire(&|| ct.is_cancelled())?;
                 store.activate_element(
                     &backend,
                     &request.element_ref,
@@ -3119,7 +3474,8 @@ impl UmbrielServer {
         let ct = context.ct;
         let details = self
             .run_a11y(move |store, backend| {
-                let _guard = input::INPUT_LOCK.acquire(&|| ct.is_cancelled())?;
+                let active_session = session::current();
+                let _guard = active_session.input_lock.acquire(&|| ct.is_cancelled())?;
                 store.set_element(
                     &backend,
                     &request.element_ref,
@@ -3225,7 +3581,8 @@ fn execute_batch(
         std::time::Instant::now() + std::time::Duration::from_millis(steps::MAX_BATCH_DURATION_MS);
     let is_cancelled = || cancelled_fn() || std::time::Instant::now() >= deadline;
 
-    let _input_guard = match input::INPUT_LOCK.acquire(&is_cancelled) {
+    let active_session = session::current();
+    let _input_guard = match active_session.input_lock.acquire(&is_cancelled) {
         Ok(guard) => guard,
         Err(err) => {
             let cancelled = cancelled_fn();
