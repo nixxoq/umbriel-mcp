@@ -20,14 +20,7 @@ fn bounded_timeout(deadline: Option<Instant>) -> Result<Duration> {
 }
 
 pub fn socket_path() -> Result<String> {
-    if let Ok(explicit) = std::env::var("UMBRIEL_SOCKET") {
-        return Ok(explicit);
-    }
-    let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
-        .context("neither UMBRIEL_SOCKET nor XDG_RUNTIME_DIR is set")?;
-    let display = std::env::var("WAYLAND_DISPLAY")
-        .unwrap_or_else(|_| crate::wayland_display::resolve_display_name(None, &[]));
-    Ok(format!("{runtime_dir}/umbriel-{display}.sock"))
+    crate::session::current().socket_path()
 }
 
 fn request_with_deadline(payload: Value, deadline: Option<Instant>) -> Result<Value> {
@@ -78,8 +71,6 @@ pub enum Protocol {
     NameColonArgument,
 }
 
-static DETECTED_PROTOCOL: std::sync::Mutex<Option<Protocol>> = std::sync::Mutex::new(None);
-
 fn is_unknown_command(error: &anyhow::Error) -> bool {
     format!("{error:#}").contains("unknown command")
 }
@@ -95,8 +86,24 @@ pub fn detect_protocol() -> Result<Protocol> {
     }
 }
 
+pub fn create_virtual_output(name: &str, mode: Option<&str>) -> Result<Value> {
+    let valid_name = crate::session::validate_output_name(name)?;
+    let mut args = vec![valid_name];
+    if let Some(m) = mode {
+        args.push(crate::session::validate_output_mode(m)?);
+    }
+    request(json!({ "cmd": "output-create", "args": args }))
+}
+
+pub fn destroy_virtual_output(name: &str) -> Result<()> {
+    let valid_name = crate::session::validate_output_name(name)?;
+    request(json!({ "cmd": "output-destroy", "args": [valid_name] })).map(|_| ())
+}
+
 fn protocol() -> Result<Protocol> {
-    let mut detected = DETECTED_PROTOCOL
+    let session = crate::session::current();
+    let mut detected = session
+        .detected_protocol
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(protocol) = *detected {
@@ -108,7 +115,9 @@ fn protocol() -> Result<Protocol> {
 }
 
 fn forget_protocol() {
-    *DETECTED_PROTOCOL
+    let session = crate::session::current();
+    *session
+        .detected_protocol
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
@@ -170,7 +179,9 @@ pub fn perform(action: &crate::actions::CompositorAction) -> Result<()> {
 }
 
 fn run_through_umbriel_command(words: &[String]) -> Result<()> {
-    let output = std::process::Command::new("umbriel")
+    let mut command = std::process::Command::new("umbriel");
+    crate::session::current().apply_subprocess_env(&mut command);
+    let output = command
         .arg("msg")
         .args(words)
         .stdin(std::process::Stdio::null())

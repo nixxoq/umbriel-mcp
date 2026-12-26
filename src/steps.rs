@@ -51,6 +51,8 @@ pub struct RunStepsRequest {
     /// omit both batch and step window_id to read the visible desktop, or set window_id to read
     /// that window via native window capture)
     pub window_id: Option<String>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -435,27 +437,25 @@ mod tests {
             let msg = validate_batch(&req, profile).unwrap_err().to_string();
             assert!(msg.contains(needle), "expected {needle:?} in {msg:?}");
         };
+        let req = |steps: Vec<BatchStep>, window_id: Option<String>| RunStepsRequest {
+            steps,
+            window_id,
+            session_id: None,
+        };
+        check_err(req(vec![], None), Profile::Full, "at least 1");
         check_err(
-            RunStepsRequest {
-                steps: vec![],
-                window_id: None,
-            },
-            Profile::Full,
-            "at least 1",
-        );
-        check_err(
-            RunStepsRequest {
-                steps: (0..=MAX_STEPS)
+            req(
+                (0..=MAX_STEPS)
                     .map(|_| BatchStep::Wait { duration_ms: 1 })
                     .collect(),
-                window_id: None,
-            },
+                None,
+            ),
             Profile::Full,
             "at most",
         );
         check_err(
-            RunStepsRequest {
-                steps: vec![
+            req(
+                vec![
                     BatchStep::Wait {
                         duration_ms: 35_000,
                     },
@@ -463,14 +463,14 @@ mod tests {
                         duration_ms: 30_000,
                     },
                 ],
-                window_id: None,
-            },
+                None,
+            ),
             Profile::Full,
             &MAX_BATCH_DURATION_MS.to_string(),
         );
         check_err(
-            RunStepsRequest {
-                steps: (0..5)
+            req(
+                (0..5)
                     .map(|_| BatchStep::Screenshot {
                         output: None,
                         window_id: None,
@@ -479,14 +479,14 @@ mod tests {
                         max_width: None,
                     })
                     .collect(),
-                window_id: None,
-            },
+                None,
+            ),
             Profile::Full,
             "step 4 (screenshot)",
         );
         check_err(
-            RunStepsRequest {
-                steps: vec![
+            req(
+                vec![
                     BatchStep::GetPixel {
                         x: 1,
                         y: 1,
@@ -498,29 +498,26 @@ mod tests {
                         window_id: None,
                     },
                 ],
-                window_id: None,
-            },
+                None,
+            ),
             Profile::ReadOnly,
             "step 1 (key_press)",
         );
         check_err(
-            RunStepsRequest {
-                steps: vec![BatchStep::Wait { duration_ms: 5 }],
-                window_id: Some("   ".into()),
-            },
+            req(vec![BatchStep::Wait { duration_ms: 5 }], Some("   ".into())),
             Profile::Full,
             "window_id must not be empty",
         );
         check_err(
-            RunStepsRequest {
-                steps: vec![BatchStep::GetPixel {
+            req(
+                vec![BatchStep::GetPixel {
                     x: 1,
                     y: 1,
                     window_id: Some(String::new()),
                     sample_size: None,
                 }],
-                window_id: None,
-            },
+                None,
+            ),
             Profile::Full,
             "step 0 (get_pixel)",
         );

@@ -160,6 +160,9 @@ fn parse_locked_hint(busctl_output: &str) -> SessionLock {
 }
 
 pub fn session_lock() -> SessionLock {
+    if !crate::session::current().is_host {
+        return SessionLock::Unlocked;
+    }
     let output = Command::new("busctl")
         .args([
             "--timeout=2",

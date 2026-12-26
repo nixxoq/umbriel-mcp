@@ -1,6 +1,4 @@
-use crate::input::{
-    INPUT_LOCK, InputGlobals, discover_input_globals, sleep_cancellable, wayland_timestamp_ms,
-};
+use crate::input::{InputGlobals, discover_input_globals, sleep_cancellable, wayland_timestamp_ms};
 use anyhow::{Context, Result, anyhow};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{MemfdFlags, memfd_create};
@@ -732,7 +730,7 @@ trait KeyboardSink {
     fn is_disconnected(&self) -> bool;
 }
 
-struct VirtualKeyboard {
+pub(crate) struct VirtualKeyboard {
     connection: Connection,
     queue: EventQueue<InputGlobals>,
     globals: InputGlobals,
@@ -886,8 +884,6 @@ impl Drop for VirtualKeyboard {
     }
 }
 
-static VIRTUAL_KEYBOARD: Mutex<Option<VirtualKeyboard>> = Mutex::new(None);
-
 fn with_cached_keyboard<K: KeyboardSink, T>(
     slot: &Mutex<Option<K>>,
     connect: impl FnOnce() -> Result<K>,
@@ -899,14 +895,16 @@ fn with_cached_keyboard<K: KeyboardSink, T>(
 fn with_virtual_keyboard_unlocked<T>(
     action: impl FnOnce(&mut VirtualKeyboard) -> Result<T>,
 ) -> Result<T> {
-    with_cached_keyboard(&VIRTUAL_KEYBOARD, VirtualKeyboard::connect, action)
+    let session = crate::session::current();
+    with_cached_keyboard(&session.keyboard, VirtualKeyboard::connect, action)
 }
 
 fn with_virtual_keyboard<T>(
     is_cancelled: &impl Fn() -> bool,
     action: impl FnOnce(&mut VirtualKeyboard) -> Result<T>,
 ) -> Result<T> {
-    let _input_guard = INPUT_LOCK.acquire(is_cancelled)?;
+    let session = crate::session::current();
+    let _input_guard = session.input_lock.acquire(is_cancelled)?;
     with_virtual_keyboard_unlocked(action)
 }
 

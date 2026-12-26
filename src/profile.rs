@@ -62,6 +62,7 @@ pub const TOOL_ACCESS: &[(&str, Access)] = &[
     ("a11y_get_tree", Access::Observe),
     ("a11y_find_elements", Access::Observe),
     ("a11y_read_element", Access::Observe),
+    ("list_virtual_desktops", Access::Observe),
     ("switch_workspace", Access::Control),
     ("focus_window", Access::Control),
     ("close_window", Access::Control),
@@ -93,8 +94,12 @@ pub const TOOL_ACCESS: &[(&str, Access)] = &[
     ("add_rule", Access::Control),
     ("replace_rule", Access::Control),
     ("remove_rule", Access::Control),
+    ("create_virtual_output", Access::Control),
+    ("destroy_virtual_output", Access::Control),
     ("launch_app", Access::Execute),
     ("confirm_launch", Access::Execute),
+    ("create_virtual_desktop", Access::Execute),
+    ("destroy_virtual_desktop", Access::Execute),
 ];
 
 fn access_for_tool(tool: &str) -> Access {

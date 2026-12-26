@@ -200,15 +200,64 @@ rmcp::elicit_safe!(LaunchApproval);
 
 #[derive(Clone, Debug)]
 pub enum Launch {
-    App(String),
-    Action(String),
+    App {
+        command: String,
+        session_id: Option<String>,
+    },
+    Action {
+        action: String,
+        session_id: Option<String>,
+    },
+    CreateVirtualDesktop {
+        name: Option<String>,
+        mode: crate::session::VirtualDesktopMode,
+        resolution: Option<String>,
+    },
+    DestroyVirtualDesktop {
+        session_id: String,
+    },
 }
 
 impl Launch {
-    pub fn program(&self) -> &str {
+    pub fn program(&self) -> String {
         match self {
-            Launch::App(command) => command.trim(),
-            Launch::Action(action) => action.trim(),
+            Launch::App {
+                command,
+                session_id,
+            } => match session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty() && *id != crate::session::HOST_SESSION_ID)
+            {
+                Some(id) => format!("{} (in virtual desktop {id})", command.trim()),
+                None => command.trim().to_owned(),
+            },
+            Launch::Action { action, session_id } => match session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty() && *id != crate::session::HOST_SESSION_ID)
+            {
+                Some(id) => format!("{} (in virtual desktop {id})", action.trim()),
+                None => action.trim().to_owned(),
+            },
+            Launch::CreateVirtualDesktop {
+                name,
+                mode,
+                resolution,
+            } => {
+                let label = name
+                    .as_deref()
+                    .map(|n| format!(" {:?}", n.trim()))
+                    .unwrap_or_default();
+                let res = resolution
+                    .as_deref()
+                    .map(|r| format!(" ({})", r.trim()))
+                    .unwrap_or_default();
+                format!("create {} virtual desktop{label}{res}", mode.as_str())
+            }
+            Launch::DestroyVirtualDesktop { session_id } => {
+                format!("destroy virtual desktop {:?}", session_id.trim())
+            }
         }
     }
 }

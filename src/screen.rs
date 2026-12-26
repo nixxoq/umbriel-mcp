@@ -470,6 +470,7 @@ const GRIM_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn grim(extra_args: &[String], deadline: Option<Instant>) -> Result<Vec<u8>> {
     let mut cmd = Command::new("grim");
+    crate::session::current().apply_subprocess_env(&mut cmd);
     cmd.args(["-t", "png", "-l", "0"]).args(extra_args).arg("-");
     let effective_deadline = Some(deadline.unwrap_or_else(|| Instant::now() + GRIM_TIMEOUT));
     let out = run_process_cancellable(cmd, "grim", None, effective_deadline, &|| false)?;
