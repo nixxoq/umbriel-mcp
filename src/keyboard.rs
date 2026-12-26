@@ -764,8 +764,7 @@ impl VirtualKeyboard {
             disconnected: false,
         };
         device.install_keymap(Keymap::base())?;
-        // Give focused clients a brief moment to bind wl_keyboard and receive wl_keyboard.enter
-        // when this virtual keyboard is the first keyboard on a headless/empty seat.
+        // HACK: let focused clients bind wl_keyboard on an empty/headless seat
         std::thread::sleep(Duration::from_millis(80));
         Ok(device)
     }
@@ -1158,8 +1157,7 @@ fn with_held_keys_with<K: KeyboardSink, T>(
             .keyboard
             .synchronize("could not confirm held keys reached Umbriel")?;
         if state.had_held_inputs() {
-            // Compatibility measure: allow Wayland clients to process modifier/key press
-            // events before pointer events arrive on the virtual pointer.
+            // HACK: let clients process modifier/key press before pointer events
             sleep_cancellable(Instant::now() + Duration::from_millis(20), is_cancelled)?;
         }
         Ok(())

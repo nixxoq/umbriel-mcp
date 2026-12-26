@@ -325,8 +325,7 @@ impl WaylandPointer {
         queue
             .roundtrip(&mut globals)
             .context("could not initialize Umbriel's virtual pointer")?;
-        // Give clients a brief moment to bind wl_pointer when this virtual pointer is the first
-        // pointer on a headless/empty seat (WLR_LIBINPUT_NO_DEVICES=1).
+        // HACK: let clients bind wl_pointer on a fresh headless seat before first input
         if !crate::session::current().is_host {
             std::thread::sleep(Duration::from_millis(80));
         }
@@ -803,8 +802,7 @@ pub(crate) fn click_at_unlocked(
         if let Some((x, y)) = target {
             pointer.validate_position(x, y)?;
             pointer.move_to(x, y)?;
-            // Compatibility measure: let Wayland clients (e.g. GTK4/Qt6) process wl_pointer.enter
-            // before dispatching the click button press.
+            // HACK: let clients process wl_pointer.enter before button press
             sleep_cancellable(Instant::now() + POINTER_ENTER_SETTLE, is_cancelled)?;
         }
         crate::keyboard::with_held_keys_unlocked(held_keys, is_cancelled, || {
@@ -840,8 +838,7 @@ pub(crate) fn scroll_at_unlocked(
         if let Some((x, y)) = target {
             pointer.validate_position(x, y)?;
             pointer.move_to(x, y)?;
-            // Compatibility measure: give Wayland clients (such as Krita's KisInputManager)
-            // a brief moment to process wl_pointer.enter/motion+frame before wheel events.
+            // HACK: let clients process wl_pointer.enter/motion before wheel events
             sleep_cancellable(Instant::now() + SCROLL_ENTER_SETTLE, is_cancelled)?;
         }
         crate::keyboard::with_held_keys_unlocked(held_keys, is_cancelled, || {

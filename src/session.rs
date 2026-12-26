@@ -593,8 +593,7 @@ impl SessionRegistry {
         );
         let outputs = with_session(Arc::clone(&context), || {
             let outputs = crate::ipc::query("outputs")?;
-            // Umbriel 1.1.0 swallows the very first virtual pointer button event on a brand-new
-            // empty seat; priming it once on the empty desktop ensures the first real click lands.
+            // HACK: Umbriel 1.1.0 drops the first virtual pointer button on an empty seat; prime once
             let _ = crate::input::click_at(
                 Some((0, 0)),
                 "left",
