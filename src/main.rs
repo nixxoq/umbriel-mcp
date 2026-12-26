@@ -1449,6 +1449,64 @@ struct ClipboardWriteRequest {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct MoveWindowRequest {
+    /// Operation: "to" (floating absolute anchor+x+y), "by" (floating delta x+y), "direction"
+    /// (left/right/up/down), "to_output" (left/right/up/down/next/previous), "scratchpad"
+    /// (toggle/move_to/restore/toggle_view), or "tab" (toggle_tabbed/next/previous/toggle_bar)
+    mode: String,
+    /// Window id (supported by "to" and "by"; other modes act on the focused window)
+    window_id: Option<String>,
+    /// Anchor for mode="to": top-left (default), top-right, bottom-left, bottom-right, center
+    anchor: Option<String>,
+    /// X coordinate (mode="to") or delta X (mode="by") in logical pixels
+    x: Option<i32>,
+    /// Y coordinate (mode="to") or delta Y (mode="by") in logical pixels
+    y: Option<i32>,
+    /// Direction or sub-action for mode="direction", "to_output", "scratchpad", or "tab"
+    target: Option<String>,
+    /// Optional scratchpad name when mode="scratchpad"
+    scratchpad_name: Option<String>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct RuntimeConfigRequest {
+    /// "get", "set", "unset", or "dump" (changes are in-memory until Umbriel exits; config.toml is untouched)
+    action: String,
+    /// Config key path (e.g. "layout.gap"), required for "get", "set", and "unset" unless all=true
+    key: Option<String>,
+    /// Value to set (string, number, boolean, or JSON value), required for action="set"
+    value: Option<serde_json::Value>,
+    /// For action="unset": clear all runtime overrides
+    all: Option<bool>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ControlOutputRequest {
+    /// "enable", "disable", "toggle", "dpms_on", "dpms_off", or "sdr_white"
+    action: String,
+    /// Output name (e.g. "DP-1"); required for enable/disable/toggle, optional for dpms/sdr_white
+    output: Option<String>,
+    /// Live SDR reference white in cd/m2 (10..=2000), required for action="sdr_white"
+    nits: Option<f64>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SetKeyboardLayoutRequest {
+    /// "next" (cycle to next layout) or "set" (select by 1-based index matching Umbriel)
+    action: String,
+    /// 1-based keyboard layout index (required when action="set", e.g. 1 for first layout)
+    index: Option<u32>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct LayoutRequest {
     /// scrolling, dwindle, master or stacking (floating on older Umbriel)
     mode: String,
@@ -2281,6 +2339,446 @@ impl UmbrielServer {
                 "destroyed virtual output {:?}",
                 request.name.trim()
             ))
+        })
+    }
+
+    #[tool(
+        description = "Move windows, place floating windows at exact coordinates (mode=\"to\" or \"by\"), move between outputs (mode=\"to_output\"), manage scratchpads (mode=\"scratchpad\"), or control tabbed columns (mode=\"tab\")."
+    )]
+    fn move_window(
+        &self,
+        Parameters(request): Parameters<MoveWindowRequest>,
+    ) -> Result<String, ErrorData> {
+        let mode = request.mode.trim().to_ascii_lowercase();
+        let mut words: Vec<String> = match mode.as_str() {
+            "to" => {
+                let (Some(x), Some(y)) = (request.x, request.y) else {
+                    return Err(ErrorData::invalid_params(
+                        "move_window(mode=\"to\") requires both x and y".to_owned(),
+                        None,
+                    ));
+                };
+                let anchor = request
+                    .anchor
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("top_left")
+                    .replace('-', "_");
+                if !matches!(
+                    anchor.as_str(),
+                    "top_left"
+                        | "top_right"
+                        | "bottom_left"
+                        | "bottom_right"
+                        | "top"
+                        | "bottom"
+                        | "left"
+                        | "right"
+                        | "center"
+                ) {
+                    return Err(ErrorData::invalid_params(
+                        format!(
+                            "unknown anchor {anchor:?}; expected top_left, top_right, bottom_left, \
+                             bottom_right, top, bottom, left, right, or center"
+                        ),
+                        None,
+                    ));
+                }
+                let mut w = vec![
+                    "window-move-to".to_owned(),
+                    anchor,
+                    x.to_string(),
+                    y.to_string(),
+                ];
+                if let Some(id) = request
+                    .window_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    w.push("--window".to_owned());
+                    w.push(id.to_owned());
+                }
+                w
+            }
+            "by" => {
+                let (Some(dx), Some(dy)) = (request.x, request.y) else {
+                    return Err(ErrorData::invalid_params(
+                        "move_window(mode=\"by\") requires both x and y deltas".to_owned(),
+                        None,
+                    ));
+                };
+                let mut w = vec!["window-move-by".to_owned(), dx.to_string(), dy.to_string()];
+                if let Some(id) = request
+                    .window_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    w.push("--window".to_owned());
+                    w.push(id.to_owned());
+                }
+                w
+            }
+            "direction" => {
+                let dir = request.target.as_deref().map(str::trim).unwrap_or("");
+                let verb = match dir {
+                    "left" => "window-move-left",
+                    "right" => "window-move-right",
+                    "up" => "window-move-up",
+                    "down" => "window-move-down",
+                    _ => {
+                        return Err(ErrorData::invalid_params(
+                            format!("unknown direction {dir:?}; expected left, right, up, or down"),
+                            None,
+                        ));
+                    }
+                };
+                vec![verb.to_owned()]
+            }
+            "to_output" => {
+                let dir = request.target.as_deref().map(str::trim).unwrap_or("");
+                let verb = match dir {
+                    "left" => "window-move-to-output-left",
+                    "right" => "window-move-to-output-right",
+                    "up" => "window-move-to-output-up",
+                    "down" => "window-move-to-output-down",
+                    "next" => "window-move-to-output-next",
+                    "previous" => "window-move-to-output-previous",
+                    _ => {
+                        return Err(ErrorData::invalid_params(
+                            format!(
+                                "unknown output direction {dir:?}; expected left, right, up, down, \
+                                 next, or previous"
+                            ),
+                            None,
+                        ));
+                    }
+                };
+                vec![verb.to_owned()]
+            }
+            "scratchpad" => {
+                let sub = request.target.as_deref().map(str::trim).unwrap_or("toggle");
+                let verb = match sub {
+                    "toggle" => "window-toggle-scratchpad",
+                    "move_to" => "window-move-to-scratchpad",
+                    "restore" => "window-restore-from-scratchpad",
+                    "toggle_view" => "scratchpad-toggle",
+                    _ => {
+                        return Err(ErrorData::invalid_params(
+                            format!(
+                                "unknown scratchpad target {sub:?}; expected toggle, move_to, \
+                                 restore, or toggle_view"
+                            ),
+                            None,
+                        ));
+                    }
+                };
+                let mut w = vec![verb.to_owned()];
+                if let Some(name) = request
+                    .scratchpad_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    w.push(name.to_owned());
+                }
+                w
+            }
+            "tab" => {
+                let sub = request.target.as_deref().map(str::trim).unwrap_or("");
+                let verb = match sub {
+                    "toggle_tabbed" => "column-toggle-tabbed",
+                    "next" => "column-focus-tab-next",
+                    "previous" => "column-focus-tab-previous",
+                    "toggle_bar" => "column-toggle-tab-bar",
+                    _ => {
+                        return Err(ErrorData::invalid_params(
+                            format!(
+                                "unknown tab target {sub:?}; expected toggle_tabbed, next, \
+                                 previous, or toggle_bar"
+                            ),
+                            None,
+                        ));
+                    }
+                };
+                vec![verb.to_owned()]
+            }
+            other => {
+                return Err(ErrorData::invalid_params(
+                    format!(
+                        "unknown move_window mode {other:?}; expected to, by, direction, \
+                         to_output, scratchpad, or tab"
+                    ),
+                    None,
+                ));
+            }
+        };
+        let summary = words.join(" ");
+        self.in_session(request.session_id.as_deref(), |_| {
+            let mut args = Vec::with_capacity(words.len() + 1);
+            args.push("msg".to_owned());
+            args.append(&mut words);
+            ipc::run_umbriel_subcommand(&args).map_err(failed)?;
+            Ok(format!("ok: {summary}"))
+        })
+    }
+
+    #[tool(
+        description = "Inspect or apply temporary runtime Umbriel config overrides (get/set/unset/dump) without modifying config.toml. Overrides reset when Umbriel exits. get/dump work in read-only; set/unset follow profile and setting security rules."
+    )]
+    fn runtime_config(
+        &self,
+        Parameters(request): Parameters<RuntimeConfigRequest>,
+    ) -> Result<String, ErrorData> {
+        let action = request.action.trim().to_ascii_lowercase();
+        let args: Vec<String> = match action.as_str() {
+            "get" => {
+                let key = request
+                    .key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ErrorData::invalid_params(
+                            "runtime_config(action=\"get\") requires key".to_owned(),
+                            None,
+                        )
+                    })?;
+                vec!["config".to_owned(), "get".to_owned(), key.to_owned()]
+            }
+            "dump" => vec!["config".to_owned(), "dump".to_owned()],
+            "set" => {
+                if self.profile < Profile::NoExec {
+                    return Err(refused(format!(
+                        "`runtime_config` set is not available in the `{}` profile; it needs `no-exec` or `full`.",
+                        self.profile
+                    )));
+                }
+                let key = request
+                    .key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ErrorData::invalid_params(
+                            "runtime_config(action=\"set\") requires key".to_owned(),
+                            None,
+                        )
+                    })?;
+                let value = request.value.as_ref().ok_or_else(|| {
+                    ErrorData::invalid_params(
+                        "runtime_config(action=\"set\") requires value".to_owned(),
+                        None,
+                    )
+                })?;
+                self.permit_setting("runtime_config", key, Some(value))?;
+                let val_str = match value {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                vec![
+                    "config".to_owned(),
+                    "set".to_owned(),
+                    key.to_owned(),
+                    val_str,
+                ]
+            }
+            "unset" => {
+                if self.profile < Profile::NoExec {
+                    return Err(refused(format!(
+                        "`runtime_config` unset is not available in the `{}` profile; it needs `no-exec` or `full`.",
+                        self.profile
+                    )));
+                }
+                if request.all == Some(true) {
+                    vec!["config".to_owned(), "unset".to_owned(), "--all".to_owned()]
+                } else {
+                    let key = request
+                        .key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            ErrorData::invalid_params(
+                                "runtime_config(action=\"unset\") requires key or all=true"
+                                    .to_owned(),
+                                None,
+                            )
+                        })?;
+                    vec!["config".to_owned(), "unset".to_owned(), key.to_owned()]
+                }
+            }
+            other => {
+                return Err(ErrorData::invalid_params(
+                    format!(
+                        "unknown runtime_config action {other:?}; expected get, set, unset, or dump"
+                    ),
+                    None,
+                ));
+            }
+        };
+        self.in_session(request.session_id.as_deref(), |_| {
+            let out = ipc::run_umbriel_subcommand(&args).map_err(failed)?;
+            if out.is_empty() {
+                Ok(format!("ok: umbriel {}", args.join(" ")))
+            } else {
+                Ok(out)
+            }
+        })
+    }
+
+    #[tool(
+        description = "Control an output's enabled state, DPMS power, or live SDR reference white (nits). Refuses disabling the last enabled output."
+    )]
+    fn control_output(
+        &self,
+        Parameters(request): Parameters<ControlOutputRequest>,
+    ) -> Result<String, ErrorData> {
+        let action = request.action.trim().to_ascii_lowercase();
+        let out_name = request
+            .output
+            .as_deref()
+            .map(session::validate_output_name)
+            .transpose()
+            .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
+        self.in_session(request.session_id.as_deref(), |_| {
+            let ensure_not_last_enabled = |target: &str| -> Result<(), ErrorData> {
+                let outputs = ipc::listed("outputs");
+                let enabled: Vec<&str> = outputs
+                    .iter()
+                    .filter(|o| o.get("enabled").and_then(|v| v.as_bool()) != Some(false))
+                    .filter_map(|o| o.get("name").and_then(|v| v.as_str()))
+                    .collect();
+                if enabled.len() <= 1 && enabled.contains(&target) {
+                    return Err(ErrorData::invalid_params(
+                        format!("refusing to disable {target:?}: it is the only enabled output"),
+                        None,
+                    ));
+                }
+                Ok(())
+            };
+            let words: Vec<String> = match action.as_str() {
+                "enable" => {
+                    let name = out_name.clone().ok_or_else(|| {
+                        ErrorData::invalid_params(
+                            "control_output(action=\"enable\") requires output".to_owned(),
+                            None,
+                        )
+                    })?;
+                    vec!["output-enable".to_owned(), name]
+                }
+                "disable" => {
+                    let name = out_name.clone().ok_or_else(|| {
+                        ErrorData::invalid_params(
+                            "control_output(action=\"disable\") requires output".to_owned(),
+                            None,
+                        )
+                    })?;
+                    ensure_not_last_enabled(&name)?;
+                    vec!["output-disable".to_owned(), name]
+                }
+                "toggle" => {
+                    let name = out_name.clone().ok_or_else(|| {
+                        ErrorData::invalid_params(
+                            "control_output(action=\"toggle\") requires output".to_owned(),
+                            None,
+                        )
+                    })?;
+                    ensure_not_last_enabled(&name)?;
+                    vec!["output-toggle".to_owned(), name]
+                }
+                "dpms_on" => {
+                    let mut w = vec!["dpms-on".to_owned()];
+                    if let Some(name) = out_name.clone() {
+                        w.push(name);
+                    }
+                    w
+                }
+                "dpms_off" => {
+                    let mut w = vec!["dpms-off".to_owned()];
+                    if let Some(name) = out_name.clone() {
+                        w.push(name);
+                    }
+                    w
+                }
+                "sdr_white" => {
+                    let nits = request.nits.ok_or_else(|| {
+                        ErrorData::invalid_params(
+                            "control_output(action=\"sdr_white\") requires nits".to_owned(),
+                            None,
+                        )
+                    })?;
+                    if !nits.is_finite() || !(10.0..=2000.0).contains(&nits) {
+                        return Err(ErrorData::invalid_params(
+                            "nits must be between 10 and 2000".to_owned(),
+                            None,
+                        ));
+                    }
+                    let mut w = vec!["output-sdr-white".to_owned(), format!("{nits}")];
+                    if let Some(name) = out_name.clone() {
+                        w.push("--output".to_owned());
+                        w.push(name);
+                    }
+                    w
+                }
+                other => {
+                    return Err(ErrorData::invalid_params(
+                        format!(
+                            "unknown control_output action {other:?}; expected enable, disable, \
+                             toggle, dpms_on, dpms_off, or sdr_white"
+                        ),
+                        None,
+                    ));
+                }
+            };
+            let summary = words.join(" ");
+            let mut args = vec!["msg".to_owned()];
+            args.extend(words);
+            ipc::run_umbriel_subcommand(&args).map_err(failed)?;
+            Ok(format!("ok: {summary}"))
+        })
+    }
+
+    #[tool(
+        description = "Switch the active keyboard layout via Umbriel (action=\"next\" to cycle, or action=\"set\" with 1-based index)."
+    )]
+    fn set_keyboard_layout(
+        &self,
+        Parameters(request): Parameters<SetKeyboardLayoutRequest>,
+    ) -> Result<String, ErrorData> {
+        let action = request.action.trim().to_ascii_lowercase();
+        let words: Vec<String> = match action.as_str() {
+            "next" => vec!["keyboard-layout-next".to_owned()],
+            "set" => {
+                let idx = request.index.ok_or_else(|| {
+                    ErrorData::invalid_params(
+                        "set_keyboard_layout(action=\"set\") requires index (>= 1)".to_owned(),
+                        None,
+                    )
+                })?;
+                if idx == 0 {
+                    return Err(ErrorData::invalid_params(
+                        "keyboard layout index is 1-based (pass 1 for the first layout)".to_owned(),
+                        None,
+                    ));
+                }
+                vec!["keyboard-layout-set".to_owned(), idx.to_string()]
+            }
+            other => {
+                return Err(ErrorData::invalid_params(
+                    format!("unknown set_keyboard_layout action {other:?}; expected next or set"),
+                    None,
+                ));
+            }
+        };
+        let summary = words.join(" ");
+        self.in_session(request.session_id.as_deref(), |_| {
+            let mut args = vec!["msg".to_owned()];
+            args.extend(words);
+            ipc::run_umbriel_subcommand(&args).map_err(failed)?;
+            Ok(format!("ok: {summary}"))
         })
     }
 

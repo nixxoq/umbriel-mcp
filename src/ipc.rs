@@ -178,24 +178,30 @@ pub fn perform(action: &crate::actions::CompositorAction) -> Result<()> {
     perform_until(action, None)
 }
 
-fn run_through_umbriel_command(words: &[String]) -> Result<()> {
+pub fn run_umbriel_subcommand(args: &[String]) -> Result<String> {
     let mut command = std::process::Command::new("umbriel");
     crate::session::current().apply_subprocess_env(&mut command);
     let output = command
-        .arg("msg")
-        .args(words)
+        .args(args)
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|cause| {
             anyhow!("cannot run the umbriel command ({cause}); is Umbriel installed and on PATH?")
         })?;
-    if output.status.success() {
-        return Ok(());
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if !output.status.success() {
+        let detail = if stderr.is_empty() { stdout } else { stderr };
+        return Err(anyhow!("umbriel rejected the request: {detail}"));
     }
-    let detail = String::from_utf8_lossy(&[output.stdout, output.stderr].concat())
-        .trim()
-        .to_owned();
-    Err(anyhow!("umbriel rejected the request: {detail}"))
+    Ok(stdout)
+}
+
+fn run_through_umbriel_command(words: &[String]) -> Result<()> {
+    let mut args = Vec::with_capacity(words.len() + 1);
+    args.push("msg".to_owned());
+    args.extend_from_slice(words);
+    run_umbriel_subcommand(&args).map(|_| ())
 }
 
 pub fn perform_text(action: &str) -> Result<()> {
