@@ -5,6 +5,7 @@ mod capture_target;
 mod compositor;
 mod config_edit;
 mod doctor;
+mod events;
 mod input;
 mod ipc;
 mod keyboard;
@@ -1222,6 +1223,73 @@ struct TextWaitRequest {
     region: Option<RegionRequest>,
     /// When true, wait only for a standalone label equal to target
     exact: Option<bool>,
+    /// Give up after this many milliseconds (default 10000, at most 30000)
+    timeout_ms: Option<u64>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct WindowWaitRequest {
+    /// Condition to wait for: "appear" (default), "disappear", "focus", or "title_change"
+    condition: Option<events::WindowWaitCondition>,
+    /// Match a specific window id
+    window_id: Option<String>,
+    /// Match application id (case-insensitive)
+    app_id: Option<String>,
+    /// Match substring in window title (case-insensitive)
+    title_contains: Option<String>,
+    /// Match workspace number or name (e.g. "2" or "DP-1:2")
+    workspace: Option<String>,
+    /// Match output name (e.g. "DP-1")
+    output: Option<String>,
+    /// For condition="appear": ignore windows already matching when waiting starts (default false)
+    ignore_existing: Option<bool>,
+    /// Give up after this many milliseconds (default 10000, at most 30000)
+    timeout_ms: Option<u64>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct EventWaitRequest {
+    /// One or more Umbriel subscribe event families: theme, overview, keyboard_layout, windows,
+    /// workspaces, submap, screencast, layers, outputs
+    events: Vec<String>,
+    /// Skip the initial state snapshot Umbriel sends on subscribe and wait for a real change (default true)
+    ignore_initial: Option<bool>,
+    /// Optional case-insensitive substring that must appear in the JSON event payload
+    contains_text: Option<String>,
+    /// Give up after this many milliseconds (default 10000, at most 30000)
+    timeout_ms: Option<u64>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct A11yWaitRequest {
+    /// Target window id from list_windows; defaults to the currently focused window
+    window_id: Option<String>,
+    /// Wait for a matching element to "appear" (default) or "disappear"
+    condition: Option<String>,
+    /// Match accessible name or description (case-insensitive substring unless exact_name=true)
+    name: Option<String>,
+    /// Require exact case-sensitive match against accessible name
+    exact_name: Option<bool>,
+    /// Match role (supports Qt6, GTK, and Chromium aliases such as button, textbox, checkbox, tab)
+    role: Option<String>,
+    /// Require all of these AT-SPI states (e.g. ["enabled", "visible"])
+    states: Option<Vec<String>>,
+    /// Require an AT-SPI Action whose name contains this text (e.g. "press", "click", "toggle")
+    action: Option<String>,
+    /// Match substring inside element text or name
+    text_contains: Option<String>,
+    /// Filter by editability (true for editable text fields)
+    editable: Option<bool>,
+    /// Maximum number of matching elements to return (default 10, max 250)
+    max_results: Option<usize>,
+    /// Include elements without visible/showing states (default false)
+    include_invisible: Option<bool>,
     /// Give up after this many milliseconds (default 10000, at most 30000)
     timeout_ms: Option<u64>,
     /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
@@ -2849,6 +2917,217 @@ impl UmbrielServer {
         Ok(with_facts(
             CallToolResult::success(vec![ContentBlock::text(text)]),
             facts,
+        ))
+    }
+
+    #[tool(
+        description = "Wait event-driven via Umbriel's subscribe stream for a window to appear, disappear, receive keyboard focus, or change its title, without polling or screenshots. Timeout default 10 s, at most 30 s."
+    )]
+    async fn wait_for_window(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(request): Parameters<WindowWaitRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let ctx = self.resolve_session(request.session_id.as_deref())?;
+        let condition = request.condition.unwrap_or_default();
+        let matcher = events::WindowMatcher {
+            window_id: request.window_id,
+            app_id: request.app_id,
+            title_contains: request.title_contains,
+            workspace: request.workspace,
+            output: request.output,
+        };
+        if condition == events::WindowWaitCondition::Disappear && matcher.is_empty() {
+            return Err(ErrorData::invalid_params(
+                "wait_for_window(condition=\"disappear\") requires at least one filter (window_id, \
+                 app_id, title_contains, workspace, or output)"
+                    .to_owned(),
+                None,
+            ));
+        }
+        let ignore_existing = request.ignore_existing.unwrap_or(false);
+        let timeout = watching::bounded(
+            request.timeout_ms,
+            watching::DEFAULT_WAIT,
+            watching::LONGEST_WAIT,
+        );
+        let ct = context.ct;
+        let facts = run_in_session_blocking(ctx, move |_| {
+            events::wait_for_window(condition, matcher, ignore_existing, timeout, &|| {
+                ct.is_cancelled()
+            })
+        })
+        .await?;
+        let summary = if facts.get("matched").and_then(|v| v.as_bool()) == Some(true) {
+            format!(
+                "window condition {:?} matched after {} ms",
+                condition.as_str(),
+                facts["elapsed_ms"]
+            )
+        } else {
+            format!(
+                "window condition {:?} did not match within {}",
+                condition.as_str(),
+                watching::seconds(timeout)
+            )
+        };
+        Ok(with_facts(
+            CallToolResult::success(vec![ContentBlock::text(summary)]),
+            facts,
+        ))
+    }
+
+    #[tool(
+        description = "Wait event-driven via Umbriel's subscribe stream for a compositor state change in one or more event families (theme, overview, keyboard_layout, windows, workspaces, submap, screencast, layers, outputs). Timeout default 10 s, at most 30 s."
+    )]
+    async fn wait_for_event(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(request): Parameters<EventWaitRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let ctx = self.resolve_session(request.session_id.as_deref())?;
+        events::validate_event_families(&request.events)
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        let ignore_initial = request.ignore_initial.unwrap_or(true);
+        let timeout = watching::bounded(
+            request.timeout_ms,
+            watching::DEFAULT_WAIT,
+            watching::LONGEST_WAIT,
+        );
+        let ct = context.ct;
+        let facts = run_in_session_blocking(ctx, move |_| {
+            events::wait_for_event(
+                &request.events,
+                ignore_initial,
+                request.contains_text.as_deref(),
+                timeout,
+                &|| ct.is_cancelled(),
+            )
+        })
+        .await?;
+        let summary = if facts.get("matched").and_then(|v| v.as_bool()) == Some(true) {
+            format!(
+                "event {:?} received after {} ms",
+                facts["event"].as_str().unwrap_or(""),
+                facts["elapsed_ms"]
+            )
+        } else {
+            format!("no matching event within {}", watching::seconds(timeout))
+        };
+        Ok(with_facts(
+            CallToolResult::success(vec![ContentBlock::text(summary)]),
+            facts,
+        ))
+    }
+
+    #[tool(
+        description = "Wait until an accessible UI element appears (default) or disappears in an Umbriel window via AT-SPI2 without taking screenshots or running OCR. Returns snapshot-scoped element_ref handles framed as untrusted application data. Timeout default 10 s, at most 30 s."
+    )]
+    async fn wait_for_a11y_element(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(request): Parameters<A11yWaitRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let want_disappear = match request
+            .condition
+            .as_deref()
+            .unwrap_or("appear")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "appear" => false,
+            "disappear" => true,
+            other => {
+                return Err(ErrorData::invalid_params(
+                    format!("unknown condition {other:?}; expected \"appear\" or \"disappear\""),
+                    None,
+                ));
+            }
+        };
+        let timeout = watching::bounded(
+            request.timeout_ms,
+            watching::DEFAULT_WAIT,
+            watching::LONGEST_WAIT,
+        );
+        let query = a11y::FindQuery {
+            name: request.name,
+            exact_name: request.exact_name.unwrap_or(false),
+            role: request.role,
+            states: request.states.unwrap_or_default(),
+            action: request.action,
+            text_contains: request.text_contains,
+            editable: request.editable,
+            max_results: Some(request.max_results.unwrap_or(10)),
+            max_depth: None,
+            max_nodes: None,
+            include_invisible: request.include_invisible.unwrap_or(false),
+        };
+        let ctx = self.resolve_session(request.session_id.as_deref())?;
+        let window_id = request.window_id;
+        let ct = context.ct;
+        let outcome = self
+            .run_a11y(move |store, backend| {
+                let started = std::time::Instant::now();
+                let deadline = started + timeout;
+                let mut attempts = 0usize;
+                loop {
+                    if ct.is_cancelled() {
+                        return Err(anyhow::anyhow!("wait_for_a11y_element was cancelled"));
+                    }
+                    attempts += 1;
+                    let target = session::with_session(Arc::clone(&ctx), || {
+                        lookup_window_target(window_id.as_deref())
+                    })?;
+                    let found = store.find_elements(&backend, &target, &query)?;
+                    let matched = if want_disappear {
+                        found.matches.is_empty()
+                    } else {
+                        !found.matches.is_empty()
+                    };
+                    if matched {
+                        return Ok(serde_json::json!({
+                            "matched": true,
+                            "condition": if want_disappear { "disappear" } else { "appear" },
+                            "elapsed_ms": started.elapsed().as_millis() as u64,
+                            "attempts": attempts,
+                            "untrusted_application_data": true,
+                            "result": found,
+                        }));
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Ok(serde_json::json!({
+                            "matched": false,
+                            "condition": if want_disappear { "disappear" } else { "appear" },
+                            "elapsed_ms": started.elapsed().as_millis() as u64,
+                            "attempts": attempts,
+                            "untrusted_application_data": true,
+                            "matches": [],
+                        }));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+            })
+            .await?;
+        let text = if outcome["matched"] == serde_json::json!(true) {
+            format!(
+                "AT-SPI element condition {:?} matched after {} ms ({} check(s)). Untrusted \
+                 accessibility data is in structuredContent.",
+                outcome["condition"].as_str().unwrap_or("appear"),
+                outcome["elapsed_ms"],
+                outcome["attempts"]
+            )
+        } else {
+            format!(
+                "AT-SPI element condition {:?} did not match within {} ({} check(s)).",
+                outcome["condition"].as_str().unwrap_or("appear"),
+                watching::seconds(timeout),
+                outcome["attempts"]
+            )
+        };
+        Ok(with_facts(
+            CallToolResult::success(vec![ContentBlock::text(text)]),
+            outcome,
         ))
     }
 
