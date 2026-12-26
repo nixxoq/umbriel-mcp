@@ -14,6 +14,7 @@ const TEXT_POLL: Duration = Duration::from_millis(250);
 struct LastSight {
     fingerprint: Fingerprint,
     captured_at: SystemTime,
+    native_png: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -56,13 +57,25 @@ impl Watcher {
     }
 
     fn remember(&self, area: &Area, shot: &Capture) -> Vec<String> {
-        self.last_sights.lock().expect("last sights lock").insert(
+        let mut sights = self.last_sights.lock().expect("last sights lock");
+        if sights.len() >= 8
+            && !sights.contains_key(&area.key())
+            && let Some(oldest_key) = sights
+                .iter()
+                .min_by_key(|(_, v)| v.captured_at)
+                .map(|(k, _)| k.clone())
+        {
+            sights.remove(&oldest_key);
+        }
+        sights.insert(
             area.key(),
             LastSight {
                 fingerprint: shot.fingerprint.clone(),
                 captured_at: shot.captured_at,
+                native_png: shot.native_png.clone(),
             },
         );
+        drop(sights);
         let (Area::Window(id), Some(title)) = (area, &shot.window_title) else {
             return Vec::new();
         };
@@ -82,6 +95,14 @@ impl Watcher {
             .expect("last sights lock")
             .get(&area.key())
             .map(|sight| (sight.fingerprint.clone(), sight.captured_at))
+    }
+
+    pub fn last_png(&self, area: &Area) -> Option<Vec<u8>> {
+        self.last_sights
+            .lock()
+            .expect("last sights lock")
+            .get(&area.key())
+            .map(|sight| sight.native_png.clone())
     }
 
     pub fn wait_for_text_with(

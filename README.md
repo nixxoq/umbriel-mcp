@@ -331,16 +331,39 @@ capture sessions or the surface under the pointer, and the tool says so.
 **Window and workspace control** — `switch_workspace`, `focus_window`, `close_window`,
 `kill_window`, `move_window_to_workspace`, `toggle_fullscreen`, `toggle_floating`,
 `resize_window`, `set_workspace_layout`, `toggle_overview`, `launch_app`, `run_action`,
-`create_virtual_output`, `destroy_virtual_output`.
+`create_virtual_output`, `destroy_virtual_output`, `move_window`, `runtime_config`,
+`control_output`, `set_keyboard_layout`.
 
 **Virtual desktops (isolated sessions)** — `create_virtual_desktop`, `list_virtual_desktops`,
 `destroy_virtual_desktop`. Spawns isolated Umbriel compositor instances (`mode: "headless"` in
 the background or `mode: "nested"` in a watchable window) with their own `WAYLAND_DISPLAY`,
-`UMBRIEL_SOCKET`, `InputLock`, cursor, keyboard focus, and outputs so parallel automation does
-not interfere with your physical mouse or keyboard. Session-scoped inspection, window, input,
-capture, OCR, `get_pixel`, `run_steps`, `launch_app`, and recording tools accept an optional
-`session_id` (default `"host"`). Managed virtual desktops require the `full` profile + approval
-and are cleaned up automatically when destroyed or when `umbriel-mcp` exits.
+`UMBRIEL_SOCKET`, `InputLock`, cursor, keyboard focus, clipboard, and outputs so parallel
+automation does not interfere with your physical mouse or keyboard. Session-scoped inspection,
+window, input, capture, OCR, `get_pixel`, `run_steps`, `launch_app`, clipboard, event-wait,
+and recording tools accept an optional `session_id` (default `"host"`). Managed virtual desktops
+require the `full` profile + approval and are cleaned up automatically when destroyed or when
+`umbriel-mcp` exits.
+
+**Event-driven waiting** — `wait_for_window` (`appear`, `disappear`, `focus`, `title_change`),
+`wait_for_event` (Umbriel `subscribe` stream across `windows`, `workspaces`, `outputs`, `layers`,
+`overview`, `submap`, `keyboard_layout`, `screencast`, `theme`), and `wait_for_a11y_element`
+(AT-SPI2 element wait without screenshots or OCR).
+
+**Rich per-session clipboard** — `clipboard_types`, `clipboard_read`, `clipboard_write` using
+native Wayland `wlr-data-control-v1` directly over each session's socket: supports plain text,
+images (`image/png` with preview and `save_to`), file URIs (`text/uri-list`), custom MIME types,
+and `primary` selection.
+
+**System control** — `audio_control` (PipeWire via `wpctl`), `media_control` (MPRIS over D-Bus),
+`send_notification` (`org.freedesktop.Notifications` over D-Bus), `open_uri` (`xdg-open`, `full`
+profile + approval), `list_processes` (`/proc`), and `kill_process` (`full` profile + approval).
+
+**Visual diff, template matching, and host safety** — `compare_screenshots` (`mode: "diff"` for
+pixel diff ratio and changed bounding boxes; `mode: "find_template"` for coarse-to-fine icon/UI
+template matching returning logical click coordinates) and `host_input_guard` (plus CLI
+`umbriel-mcp pause` / `umbriel-mcp resume`, which freeze host desktop mouse/keyboard input while
+leaving virtual desktops running; `run_steps` on `"host"` also subscribes to overview/workspace
+changes to abort immediately on human takeover).
 
 **Input** — `mouse_move`, `mouse_click`, `mouse_scroll`, `mouse_drag`, `type_text`,
 `key_press`. These drive your real mouse and keyboard, so they collide with you if you use the

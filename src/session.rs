@@ -591,8 +591,20 @@ impl SessionRegistry {
             runtime_dir,
             umbriel_socket.clone(),
         );
-        let outputs = with_session(Arc::clone(&context), || crate::ipc::query("outputs"))
-            .with_context(|| format!("virtual desktop {id:?} started but IPC probe failed"))?;
+        let outputs = with_session(Arc::clone(&context), || {
+            let outputs = crate::ipc::query("outputs")?;
+            // Umbriel 1.1.0 swallows the very first virtual pointer button event on a brand-new
+            // empty seat; priming it once on the empty desktop ensures the first real click lands.
+            let _ = crate::input::click_at(
+                Some((0, 0)),
+                "left",
+                false,
+                &crate::keyboard::HeldKeys::default(),
+                || false,
+            );
+            Ok::<_, anyhow::Error>(outputs)
+        })
+        .with_context(|| format!("virtual desktop {id:?} started but IPC probe failed"))?;
         let pid = guard.pid();
 
         let mut managed = self

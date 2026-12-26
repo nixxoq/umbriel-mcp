@@ -25,6 +25,7 @@ mod steps;
 mod system;
 mod uninstall;
 mod update;
+mod visual;
 mod watching;
 mod wayland_display;
 mod window_capture;
@@ -1563,6 +1564,39 @@ struct KillProcessRequest {
     pid: u32,
     /// Signal name: TERM (default), INT, HUP, KILL, STOP, or CONT
     signal: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct CompareScreenshotsRequest {
+    /// "diff" (default: pixel diff & changed bounding box) or "find_template" (locate an icon/template PNG)
+    mode: Option<String>,
+    /// For mode="diff": optional path to the baseline image (omit to compare against the previous capture of this area)
+    before_path: Option<String>,
+    /// Optional path to the second/target image (omit to capture live from output/window_id/region/session_id)
+    after_path: Option<String>,
+    /// For mode="find_template": path to the template/icon image to locate
+    template_path: Option<String>,
+    /// Capture only this output when capturing live
+    output: Option<String>,
+    /// Capture only this window_id when capturing live
+    window_id: Option<String>,
+    /// Capture only this region when capturing live
+    region: Option<RegionRequest>,
+    /// For mode="diff": per-channel RGB difference threshold 0..=255 (default 12)
+    threshold: Option<u8>,
+    /// For mode="find_template": minimum match score 0.0..=1.0 (default 0.85)
+    min_score: Option<f64>,
+    /// Target desktop session id (omit or "host" for the physical desktop, or a virtual desktop id)
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct HostInputGuardRequest {
+    /// "status" (read-only allowed), "pause" (freeze all host mouse/keyboard input), or "resume"
+    action: String,
+    /// When true with pause/resume, also write/remove the $XDG_RUNTIME_DIR/umbriel-mcp-host-paused flag
+    /// file affecting all running umbriel-mcp instances (default false)
+    persistent: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -3115,6 +3149,7 @@ impl UmbrielServer {
         Parameters(position): Parameters<PointerPosition>,
     ) -> Result<String, ErrorData> {
         let ctx = self.resolve_session(position.session_id.as_deref())?;
+        visual::ensure_session_input_allowed(&ctx).map_err(|e| refused(e.to_string()))?;
         let held =
             parse_held_keys_param(position.modifiers.as_deref(), position.hold_keys.as_deref())?;
         let (x, y) = session::with_session(Arc::clone(&ctx), || {
@@ -3138,6 +3173,7 @@ impl UmbrielServer {
         Parameters(request): Parameters<ClickRequest>,
     ) -> Result<String, ErrorData> {
         let ctx = self.resolve_session(request.session_id.as_deref())?;
+        visual::ensure_session_input_allowed(&ctx).map_err(|e| refused(e.to_string()))?;
         let button = request.button.unwrap_or_else(|| "left".to_string());
         let double = request.double.unwrap_or(false);
         let held =
@@ -3175,6 +3211,7 @@ impl UmbrielServer {
         Parameters(request): Parameters<ScrollRequest>,
     ) -> Result<String, ErrorData> {
         let ctx = self.resolve_session(request.session_id.as_deref())?;
+        visual::ensure_session_input_allowed(&ctx).map_err(|e| refused(e.to_string()))?;
         let direction = request.direction.unwrap_or_else(|| "down".to_string());
         let amount = request.amount.unwrap_or(3);
         let held =
@@ -3208,6 +3245,7 @@ impl UmbrielServer {
         Parameters(request): Parameters<DragRequest>,
     ) -> Result<String, ErrorData> {
         let ctx = self.resolve_session(request.session_id.as_deref())?;
+        visual::ensure_session_input_allowed(&ctx).map_err(|e| refused(e.to_string()))?;
         let button = request.button.unwrap_or_else(|| "left".to_string());
         let held =
             parse_held_keys_param(request.modifiers.as_deref(), request.hold_keys.as_deref())?;
@@ -3261,6 +3299,7 @@ impl UmbrielServer {
         Parameters(request): Parameters<TypeRequest>,
     ) -> Result<String, ErrorData> {
         let ctx = self.resolve_session(request.session_id.as_deref())?;
+        visual::ensure_session_input_allowed(&ctx).map_err(|e| refused(e.to_string()))?;
         if let Some(id) = &request.window_id {
             session::with_session(Arc::clone(&ctx), || {
                 require_keyboard_focus(id, "nothing was typed")
@@ -3296,6 +3335,7 @@ impl UmbrielServer {
         Parameters(request): Parameters<KeyRequest>,
     ) -> Result<String, ErrorData> {
         let ctx = self.resolve_session(request.session_id.as_deref())?;
+        visual::ensure_session_input_allowed(&ctx).map_err(|e| refused(e.to_string()))?;
         if let Some(id) = &request.window_id {
             session::with_session(Arc::clone(&ctx), || {
                 require_keyboard_focus(id, "nothing was pressed")
@@ -3359,6 +3399,16 @@ impl UmbrielServer {
         Parameters(request): Parameters<steps::RunStepsRequest>,
     ) -> Result<CallToolResult, ErrorData> {
         let ctx = self.resolve_session(request.session_id.as_deref())?;
+        if request.steps.iter().any(|s| {
+            !matches!(
+                s,
+                steps::BatchStep::GetPixel { .. }
+                    | steps::BatchStep::Screenshot { .. }
+                    | steps::BatchStep::Wait { .. }
+            )
+        }) {
+            visual::ensure_session_input_allowed(&ctx).map_err(|e| refused(e.to_string()))?;
+        }
         steps::validate_batch(&request, self.profile)
             .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
         let ct = context.ct;
@@ -3497,6 +3547,7 @@ impl UmbrielServer {
         Parameters(request): Parameters<ClickTextRequest>,
     ) -> Result<String, ErrorData> {
         let ctx = self.resolve_session(request.session_id.as_deref())?;
+        visual::ensure_session_input_allowed(&ctx).map_err(|e| refused(e.to_string()))?;
         let area = area_from(request.output, request.window_id, request.region)?;
         let capture_area = area.clone();
         let (shot, _) = run_in_session_blocking(Arc::clone(&ctx), move |sess| {
@@ -4285,6 +4336,249 @@ impl UmbrielServer {
     }
 
     #[tool(
+        description = "Compare screenshots (mode=\"diff\": pixel diff ratio and changed bounding box against before_path or previous capture of the same area) or locate a template/icon PNG on screen/window (mode=\"find_template\": returns match score and logical click coordinates screen_x/screen_y)."
+    )]
+    async fn compare_screenshots(
+        &self,
+        Parameters(request): Parameters<CompareScreenshotsRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let mode = request
+            .mode
+            .as_deref()
+            .unwrap_or("diff")
+            .trim()
+            .to_ascii_lowercase();
+        let expand = |p: &str| -> Result<String, ErrorData> {
+            let trimmed = p.trim();
+            if let Some(rest) = trimmed.strip_prefix("~/") {
+                let home = std::env::var("HOME")
+                    .map_err(|_| ErrorData::invalid_params("HOME is not set".to_owned(), None))?;
+                Ok(format!("{home}/{rest}"))
+            } else {
+                Ok(trimmed.to_owned())
+            }
+        };
+        let load_image_file = |path: &str| -> anyhow::Result<image::DynamicImage> {
+            let raw =
+                std::fs::read(path).with_context(|| format!("cannot read image file {path:?}"))?;
+            image::load_from_memory(&raw)
+                .with_context(|| format!("{path:?} is not a supported image"))
+        };
+        match mode.as_str() {
+            "diff" => {
+                let threshold = request.threshold.unwrap_or(12);
+                let before_path = request.before_path.as_deref().map(expand).transpose()?;
+                let after_path = request.after_path.as_deref().map(expand).transpose()?;
+                let ctx = self.resolve_session(request.session_id.as_deref())?;
+                let area = if after_path.is_none() || before_path.is_none() {
+                    Some(area_from(
+                        request.output,
+                        request.window_id,
+                        request.region,
+                    )?)
+                } else {
+                    None
+                };
+                let (diff, shot_meta) = run_in_session_blocking(ctx, move |sess| {
+                    let prev_png = match (&before_path, &area) {
+                        (Some(_), _) => None,
+                        (None, Some(a)) => sess.watcher.last_png(a),
+                        (None, None) => None,
+                    };
+                    let (after_img, live_shot) = match &after_path {
+                        Some(p) => (load_image_file(p)?, None),
+                        None => {
+                            let a = area.as_ref().expect("area computed");
+                            let (shot, _) = sess.watcher.capture(a, screen::DEFAULT_MAX_WIDTH)?;
+                            let img = image::load_from_memory(&shot.native_png)?;
+                            (img, Some(shot))
+                        }
+                    };
+                    let before_img = match (&before_path, prev_png) {
+                        (Some(p), _) => load_image_file(p)?,
+                        (None, Some(png)) => image::load_from_memory(&png)?,
+                        (None, None) => {
+                            return Err(anyhow::anyhow!(
+                                "no previous capture remembered for this area; pass before_path \
+                                 or capture it with screenshot first"
+                            ));
+                        }
+                    };
+                    let diff = visual::diff_images(&before_img, &after_img, threshold)?;
+                    let mapped_bbox = diff.bbox.as_ref().map(|b| {
+                        if let Some(shot) = &live_shot {
+                            let (sx0, sy0) = shot.screen_point(b.x, b.y);
+                            let (sx1, sy1) = shot.screen_point(b.x + b.width, b.y + b.height);
+                            serde_json::json!({
+                                "native": {"x": b.x, "y": b.y, "width": b.width, "height": b.height},
+                                "screen": {"x": sx0, "y": sy0, "width": (sx1 - sx0).max(1), "height": (sy1 - sy0).max(1)},
+                            })
+                        } else {
+                            serde_json::json!({
+                                "native": {"x": b.x, "y": b.y, "width": b.width, "height": b.height},
+                            })
+                        }
+                    });
+                    Ok((diff, mapped_bbox))
+                })
+                .await?;
+                let facts = serde_json::json!({
+                    "mode": "diff",
+                    "changed": diff.changed,
+                    "dimensions_changed": diff.dimensions_changed,
+                    "before_size": {"width": diff.before_size.0, "height": diff.before_size.1},
+                    "after_size": {"width": diff.after_size.0, "height": diff.after_size.1},
+                    "changed_pixels": diff.changed_pixels,
+                    "total_pixels": diff.total_pixels,
+                    "changed_ratio": diff.changed_ratio,
+                    "threshold": threshold,
+                    "changed_bbox": shot_meta,
+                });
+                let text = format!(
+                    "changed={} ({:.2}% of pixels, {}/{})",
+                    diff.changed,
+                    diff.changed_ratio * 100.0,
+                    diff.changed_pixels,
+                    diff.total_pixels
+                );
+                Ok(with_facts(
+                    CallToolResult::success(vec![ContentBlock::text(text)]),
+                    facts,
+                ))
+            }
+            "find_template" => {
+                let tpl_raw = request.template_path.as_deref().ok_or_else(|| {
+                    ErrorData::invalid_params(
+                        "compare_screenshots(mode=\"find_template\") requires template_path"
+                            .to_owned(),
+                        None,
+                    )
+                })?;
+                let tpl_path = expand(tpl_raw)?;
+                let after_path = request.after_path.as_deref().map(expand).transpose()?;
+                let min_score = request.min_score.unwrap_or(0.85);
+                if !min_score.is_finite() || !(0.0..=1.0).contains(&min_score) {
+                    return Err(ErrorData::invalid_params(
+                        "min_score must be between 0.0 and 1.0".to_owned(),
+                        None,
+                    ));
+                }
+                let ctx = self.resolve_session(request.session_id.as_deref())?;
+                let area = if after_path.is_none() {
+                    Some(area_from(
+                        request.output,
+                        request.window_id,
+                        request.region,
+                    )?)
+                } else {
+                    None
+                };
+                let facts = run_in_session_blocking(ctx, move |sess| {
+                    let tpl_img = load_image_file(&tpl_path)?;
+                    let (hay_img, live_shot) = match &after_path {
+                        Some(p) => (load_image_file(p)?, None),
+                        None => {
+                            let a = area.as_ref().expect("area computed");
+                            let (shot, _) = sess.watcher.capture(a, screen::DEFAULT_MAX_WIDTH)?;
+                            let img = image::load_from_memory(&shot.native_png)?;
+                            (img, Some(shot))
+                        }
+                    };
+                    let hit = visual::find_template(&hay_img, &tpl_img, min_score)?;
+                    let cx = hit.x + hit.width / 2;
+                    let cy = hit.y + hit.height / 2;
+                    let screen_pt = live_shot.as_ref().map(|shot| shot.screen_point(cx, cy));
+                    Ok(serde_json::json!({
+                        "mode": "find_template",
+                        "found": hit.found,
+                        "score": hit.score,
+                        "min_score": min_score,
+                        "match": {
+                            "x": hit.x,
+                            "y": hit.y,
+                            "width": hit.width,
+                            "height": hit.height,
+                            "center_x": cx,
+                            "center_y": cy,
+                            "screen_x": screen_pt.map(|(x, _)| x),
+                            "screen_y": screen_pt.map(|(_, y)| y),
+                        },
+                    }))
+                })
+                .await?;
+                let found = facts["found"].as_bool().unwrap_or(false);
+                let score = facts["score"].as_f64().unwrap_or(0.0);
+                let text = if found {
+                    format!(
+                        "template found (score={score:.3}) at native ({}, {}) screen ({:?}, {:?})",
+                        facts["match"]["center_x"],
+                        facts["match"]["center_y"],
+                        facts["match"]["screen_x"],
+                        facts["match"]["screen_y"]
+                    )
+                } else {
+                    format!("template not found (best score={score:.3} < min_score={min_score:.3})")
+                };
+                Ok(with_facts(
+                    CallToolResult::success(vec![ContentBlock::text(text)]),
+                    facts,
+                ))
+            }
+            other => Err(ErrorData::invalid_params(
+                format!(
+                    "unknown compare_screenshots mode {other:?}; expected diff or find_template"
+                ),
+                None,
+            )),
+        }
+    }
+
+    #[tool(
+        description = "Inspect or toggle the host desktop emergency input pause guard (action=\"status\", \"pause\", or \"resume\"). Pausing blocks all mouse/keyboard input on \"host\" immediately while leaving isolated virtual desktops running normally. status works in read-only; pause/resume require no-exec or full."
+    )]
+    fn host_input_guard(
+        &self,
+        Parameters(request): Parameters<HostInputGuardRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let action = request.action.trim().to_ascii_lowercase();
+        let persistent = request.persistent.unwrap_or(false);
+        let value = match action.as_str() {
+            "status" => visual::host_guard_status(),
+            "pause" => {
+                if self.profile < Profile::NoExec {
+                    return Err(refused(format!(
+                        "`host_input_guard` pause is not available in the `{}` profile; it needs `no-exec` or `full`.",
+                        self.profile
+                    )));
+                }
+                visual::set_host_input_paused(true, persistent).map_err(failed)?
+            }
+            "resume" => {
+                if self.profile < Profile::NoExec {
+                    return Err(refused(format!(
+                        "`host_input_guard` resume is not available in the `{}` profile; it needs `no-exec` or `full`.",
+                        self.profile
+                    )));
+                }
+                visual::set_host_input_paused(false, persistent).map_err(failed)?
+            }
+            other => {
+                return Err(ErrorData::invalid_params(
+                    format!(
+                        "unknown host_input_guard action {other:?}; expected status, pause, or resume"
+                    ),
+                    None,
+                ));
+            }
+        };
+        let text = as_pretty_json(value.clone())?;
+        Ok(with_facts(
+            CallToolResult::success(vec![ContentBlock::text(text)]),
+            value,
+        ))
+    }
+
+    #[tool(
         description = "Read the native AT-SPI accessibility tree for an Umbriel window (defaults to the focused window). Returns snapshot-scoped element_ref handles (\"sN:eM\") and untrusted application data. Falls back cleanly with diagnostics if the app does not export an AT-SPI tree."
     )]
     async fn a11y_get_tree(
@@ -4818,9 +5112,17 @@ fn execute_batch(
     let total_steps = request.steps.len();
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_millis(steps::MAX_BATCH_DURATION_MS);
-    let is_cancelled = || cancelled_fn() || std::time::Instant::now() >= deadline;
-
     let active_session = session::current();
+    let host_guard = active_session
+        .is_host
+        .then(visual::HostTakeoverGuard::start_for_host);
+    let is_cancelled = || {
+        cancelled_fn()
+            || std::time::Instant::now() >= deadline
+            || host_guard
+                .as_ref()
+                .is_some_and(visual::HostTakeoverGuard::is_triggered)
+    };
     let _input_guard = match active_session.input_lock.acquire(&is_cancelled) {
         Ok(guard) => guard,
         Err(err) => {
@@ -4851,6 +5153,15 @@ fn execute_batch(
                 true,
                 false,
                 format!("step {index} ({action}): cancelled before execution"),
+            ))
+        } else if let Some(guard_reason) = host_guard
+            .as_ref()
+            .and_then(visual::HostTakeoverGuard::reason)
+        {
+            Some((
+                true,
+                false,
+                format!("step {index} ({action}): aborted ({guard_reason})"),
             ))
         } else if std::time::Instant::now() >= deadline {
             Some((
@@ -5357,6 +5668,11 @@ enum Command {
         #[arg(long)]
         keep_binary: bool,
     },
+    /// Emergency-pause all host desktop mouse/keyboard input across running umbriel-mcp servers
+    /// (virtual desktops keep running)
+    Pause,
+    /// Resume host desktop mouse/keyboard input after `umbriel-mcp pause`
+    Resume,
 }
 
 fn main() -> anyhow::Result<std::process::ExitCode> {
@@ -5377,6 +5693,16 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
         }) => return Ok(register::run(harness, profile, !no_extension)),
         Some(Command::Uninstall { yes, keep_binary }) => {
             return Ok(uninstall::run(yes, keep_binary));
+        }
+        Some(Command::Pause) => {
+            let status = visual::set_host_input_paused(true, true)?;
+            println!("{status}");
+            return Ok(std::process::ExitCode::SUCCESS);
+        }
+        Some(Command::Resume) => {
+            let status = visual::set_host_input_paused(false, true)?;
+            println!("{status}");
+            return Ok(std::process::ExitCode::SUCCESS);
         }
         None => {}
     }
