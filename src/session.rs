@@ -62,6 +62,7 @@ pub struct SessionContext {
     pub(crate) input_lock: crate::input::InputLock,
     pub(crate) pointer: Mutex<Option<crate::input::WaylandPointer>>,
     pub(crate) keyboard: Mutex<Option<crate::keyboard::VirtualKeyboard>>,
+    pub(crate) clipboard_owners: Mutex<crate::clipboard::ClipboardOwners>,
     pub watcher: Arc<crate::watching::Watcher>,
     pub recorder: Arc<crate::recording::Recorder>,
 }
@@ -80,6 +81,7 @@ impl SessionContext {
                 input_lock: crate::input::InputLock::new(),
                 pointer: Mutex::new(None),
                 keyboard: Mutex::new(None),
+                clipboard_owners: Mutex::new(crate::clipboard::ClipboardOwners::default()),
                 watcher: Arc::default(),
                 recorder: Arc::default(),
             })
@@ -102,6 +104,7 @@ impl SessionContext {
             input_lock: crate::input::InputLock::new(),
             pointer: Mutex::new(None),
             keyboard: Mutex::new(None),
+            clipboard_owners: Mutex::new(crate::clipboard::ClipboardOwners::default()),
             watcher: Arc::default(),
             recorder: Arc::default(),
         })
@@ -179,6 +182,10 @@ impl SessionContext {
             .keyboard
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.clipboard_owners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 }
 

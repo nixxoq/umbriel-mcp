@@ -764,6 +764,9 @@ impl VirtualKeyboard {
             disconnected: false,
         };
         device.install_keymap(Keymap::base())?;
+        // Give focused clients a brief moment to bind wl_keyboard and receive wl_keyboard.enter
+        // when this virtual keyboard is the first keyboard on a headless/empty seat.
+        std::thread::sleep(Duration::from_millis(80));
         Ok(device)
     }
 

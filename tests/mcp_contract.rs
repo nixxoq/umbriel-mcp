@@ -4407,3 +4407,38 @@ fn event_wait_tools_validate_parameters_and_allow_read_only_profile() {
         "active sessions: host",
     );
 }
+
+#[test]
+fn rich_clipboard_tools_enforce_profiles_and_validate_inputs() {
+    let fake = FakeUmbriel::start(canned_replies());
+    let mut ro = McpProcess::start_with_profile(&fake.path, "read-only");
+    assert_err_contains(
+        &ro.call_tool("clipboard_write", json!({"text": "nope"})),
+        "read-only",
+    );
+    assert_err_contains(
+        &ro.call_tool("clipboard_types", json!({"session_id": "missing"})),
+        "active sessions: host",
+    );
+
+    let mut full = McpProcess::start(&fake.path);
+    assert_err_contains(&full.call_tool("clipboard_write", json!({})), "exactly one");
+    assert_err_contains(
+        &full.call_tool(
+            "clipboard_write",
+            json!({"text": "a", "file_uris": ["/tmp/a"]}),
+        ),
+        "exactly one",
+    );
+    assert_err_contains(
+        &full.call_tool("clipboard_write", json!({"file_uris": ["relative.txt"]})),
+        "absolute path",
+    );
+    assert_err_contains(
+        &full.call_tool(
+            "clipboard_write",
+            json!({"image_path": "/nonexistent/img.png"}),
+        ),
+        "cannot read image",
+    );
+}
