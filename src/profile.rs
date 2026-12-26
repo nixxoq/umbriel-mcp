@@ -51,6 +51,7 @@ pub const TOOL_ACCESS: &[(&str, Access)] = &[
     ("wait_for_text", Access::Observe),
     ("wait_for_change", Access::Observe),
     ("clipboard_read", Access::Observe),
+    ("clipboard_types", Access::Observe),
     ("start_recording", Access::Observe),
     ("stop_recording", Access::Observe),
     ("umbriel_info", Access::Observe),

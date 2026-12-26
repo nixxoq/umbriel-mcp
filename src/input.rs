@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
-use std::io::Read;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use wayland_client::protocol::{wl_pointer, wl_registry, wl_seat};
@@ -9,8 +8,6 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboar
 use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_manager_v1, zwlr_virtual_pointer_v1,
 };
-use wl_clipboard_rs::copy;
-use wl_clipboard_rs::paste::{self, ClipboardType, MimeType as PasteMimeType, Seat};
 
 pub const DEFAULT_DRAG_DURATION_MS: u32 = 250;
 pub const MAX_DRAG_DURATION_MS: u32 = 30_000;
@@ -911,37 +908,6 @@ pub fn drag_path(
 }
 
 pub use crate::keyboard::{press_keys, type_text};
-
-pub fn clipboard_read() -> Result<String> {
-    let (mut reader, _) = paste::get_contents(
-        ClipboardType::Regular,
-        Seat::Unspecified,
-        PasteMimeType::Text,
-    )
-    .map_err(describe_paste_failure)?;
-    let mut contents = Vec::new();
-    reader
-        .read_to_end(&mut contents)
-        .context("could not read the clipboard contents")?;
-    String::from_utf8(contents).map_err(|_| anyhow!("the clipboard text is not valid UTF-8"))
-}
-
-fn describe_paste_failure(error: paste::Error) -> anyhow::Error {
-    match error {
-        paste::Error::ClipboardEmpty => anyhow!("the clipboard is empty"),
-        paste::Error::NoMimeType => anyhow!("the clipboard holds no text"),
-        other => anyhow!("could not read the clipboard: {other}"),
-    }
-}
-
-pub fn clipboard_write(text: &str) -> Result<()> {
-    copy::Options::new()
-        .copy(
-            copy::Source::Bytes(text.as_bytes().into()),
-            copy::MimeType::Text,
-        )
-        .map_err(|error| anyhow!("could not write the clipboard: {error}"))
-}
 
 #[cfg(test)]
 mod tests {
