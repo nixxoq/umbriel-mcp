@@ -4507,3 +4507,62 @@ fn umbriel_control_tools_enforce_profiles_validation_and_last_output_guard() {
         "requires index",
     );
 }
+
+#[test]
+fn system_control_tools_enforce_profiles_validation_and_approval() {
+    let fake = FakeUmbriel::start(canned_replies());
+
+    let mut ro = McpProcess::start_with_profile(&fake.path, "read-only");
+    let procs = ro.call_tool("list_processes", json!({"limit": 5}));
+    assert_eq!(procs["result"]["isError"], false, "{procs}");
+    assert_eq!(
+        procs["result"]["structuredContent"]["untrusted_application_data"],
+        true
+    );
+    assert_err_contains(
+        &ro.call_tool("audio_control", json!({"action": "mute"})),
+        "read-only",
+    );
+    assert_err_contains(
+        &ro.call_tool("media_control", json!({"action": "play_pause"})),
+        "read-only",
+    );
+    assert_err_contains(
+        &ro.call_tool("send_notification", json!({"summary": "hi"})),
+        "read-only",
+    );
+    assert_err_contains(
+        &ro.call_tool("open_uri", json!({"uri": "https://example.com"})),
+        "read-only",
+    );
+    assert_err_contains(
+        &ro.call_tool("kill_process", json!({"pid": 1})),
+        "read-only",
+    );
+
+    let mut no_exec = McpProcess::start_with_profile(&fake.path, "no-exec");
+    assert_err_contains(
+        &no_exec.call_tool("open_uri", json!({"uri": "https://example.com"})),
+        "no-exec",
+    );
+    assert_err_contains(
+        &no_exec.call_tool("kill_process", json!({"pid": 1})),
+        "no-exec",
+    );
+
+    let mut full = McpProcess::start(&fake.path);
+    assert_err_contains(
+        &full.call_tool("open_uri", json!({"uri": "javascript:alert(1)"})),
+        "http://",
+    );
+    assert_err_contains(
+        &full.call_tool("kill_process", json!({"pid": 1})),
+        "refusing to signal PID 1",
+    );
+    let open_prompt =
+        text_content(&full.call_tool("open_uri", json!({"uri": "https://example.com"})));
+    assert!(
+        open_prompt.contains("confirm_launch") && open_prompt.contains("https://example.com"),
+        "{open_prompt}"
+    );
+}

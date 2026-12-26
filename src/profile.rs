@@ -68,6 +68,9 @@ pub const TOOL_ACCESS: &[(&str, Access)] = &[
     ("wait_for_event", Access::Observe),
     ("wait_for_a11y_element", Access::Observe),
     ("runtime_config", Access::Observe),
+    ("audio_control", Access::Observe),
+    ("media_control", Access::Observe),
+    ("list_processes", Access::Observe),
     ("switch_workspace", Access::Control),
     ("focus_window", Access::Control),
     ("close_window", Access::Control),
@@ -104,10 +107,13 @@ pub const TOOL_ACCESS: &[(&str, Access)] = &[
     ("move_window", Access::Control),
     ("control_output", Access::Control),
     ("set_keyboard_layout", Access::Control),
+    ("send_notification", Access::Control),
     ("launch_app", Access::Execute),
     ("confirm_launch", Access::Execute),
     ("create_virtual_desktop", Access::Execute),
     ("destroy_virtual_desktop", Access::Execute),
+    ("open_uri", Access::Execute),
+    ("kill_process", Access::Execute),
 ];
 
 fn access_for_tool(tool: &str) -> Access {
