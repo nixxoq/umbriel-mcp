@@ -216,6 +216,14 @@ pub enum Launch {
     DestroyVirtualDesktop {
         session_id: String,
     },
+    OpenUri {
+        uri: String,
+    },
+    KillProcess {
+        pid: u32,
+        signal: String,
+        process_name: String,
+    },
 }
 
 impl Launch {
@@ -258,6 +266,12 @@ impl Launch {
             Launch::DestroyVirtualDesktop { session_id } => {
                 format!("destroy virtual desktop {:?}", session_id.trim())
             }
+            Launch::OpenUri { uri } => format!("xdg-open {}", uri.trim()),
+            Launch::KillProcess {
+                pid,
+                signal,
+                process_name,
+            } => format!("send SIG{signal} to PID {pid} ({process_name})"),
         }
     }
 }
