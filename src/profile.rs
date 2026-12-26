@@ -71,6 +71,8 @@ pub const TOOL_ACCESS: &[(&str, Access)] = &[
     ("audio_control", Access::Observe),
     ("media_control", Access::Observe),
     ("list_processes", Access::Observe),
+    ("compare_screenshots", Access::Observe),
+    ("host_input_guard", Access::Observe),
     ("switch_workspace", Access::Control),
     ("focus_window", Access::Control),
     ("close_window", Access::Control),

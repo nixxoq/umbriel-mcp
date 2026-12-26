@@ -4566,3 +4566,34 @@ fn system_control_tools_enforce_profiles_validation_and_approval() {
         "{open_prompt}"
     );
 }
+
+#[test]
+fn visual_and_host_guard_tools_enforce_profiles_validation_and_pause() {
+    let fake = FakeUmbriel::start(canned_replies());
+
+    let mut ro = McpProcess::start_with_profile(&fake.path, "read-only");
+    let st = ro.call_tool("host_input_guard", json!({"action": "status"}));
+    assert_eq!(st["result"]["isError"], false, "{st}");
+    assert_err_contains(
+        &ro.call_tool("host_input_guard", json!({"action": "pause"})),
+        "read-only",
+    );
+    assert_err_contains(
+        &ro.call_tool("compare_screenshots", json!({"mode": "find_template"})),
+        "requires template_path",
+    );
+
+    let mut full = McpProcess::start(&fake.path);
+    let paused = full.call_tool("host_input_guard", json!({"action": "pause"}));
+    assert_eq!(paused["result"]["structuredContent"]["paused"], true);
+    assert_err_contains(
+        &full.call_tool("mouse_move", json!({"x": 10, "y": 10})),
+        "host_input_guard",
+    );
+    assert_err_contains(
+        &full.call_tool("key_press", json!({"keys": "Escape"})),
+        "host_input_guard",
+    );
+    let resumed = full.call_tool("host_input_guard", json!({"action": "resume"}));
+    assert_eq!(resumed["result"]["structuredContent"]["paused"], false);
+}
