@@ -4377,3 +4377,33 @@ fn virtual_desktop_and_virtual_output_tools_enforce_profiles_validation_and_ipc(
         "{pending_msg}"
     );
 }
+
+#[test]
+fn event_wait_tools_validate_parameters_and_allow_read_only_profile() {
+    let fake = FakeUmbriel::start(canned_replies());
+    let mut ro = McpProcess::start_with_profile(&fake.path, "read-only");
+
+    assert_err_contains(
+        &ro.call_tool("wait_for_window", json!({"condition": "disappear"})),
+        "requires at least one filter",
+    );
+    assert_err_contains(
+        &ro.call_tool("wait_for_event", json!({"events": []})),
+        "at least one",
+    );
+    assert_err_contains(
+        &ro.call_tool("wait_for_event", json!({"events": ["not_a_family"]})),
+        "unknown Umbriel event family",
+    );
+    assert_err_contains(
+        &ro.call_tool("wait_for_a11y_element", json!({"condition": "bogus"})),
+        "unknown condition",
+    );
+    assert_err_contains(
+        &ro.call_tool(
+            "wait_for_window",
+            json!({"app_id": "kitty", "session_id": "missing"}),
+        ),
+        "active sessions: host",
+    );
+}
